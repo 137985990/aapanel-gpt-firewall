@@ -105,6 +105,7 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
 '''
     __path = '/www/server/free_waf/'
     __access_log_path = '/www/wwwlogs'
+    __free_waf_log_dir = '/www/wwwlogs/free_waf_log/'
     __state = {True:'开启',False:'关闭',0:'停用',1:'启用'}
     __config = None
     __PATH='/www/server/panel/plugin/free_waf/'
@@ -123,13 +124,13 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
         module = sys.modules.get(key)
         if (module is None or getattr(module, '__file__', None) != path
                 or getattr(module, '_source_signature', None) != signature
-                or getattr(module, 'PLUGIN_VERSION', '') != '0.1.15'):
+                or getattr(module, 'PLUGIN_VERSION', '') != '0.1.16'):
             spec = importlib.util.spec_from_file_location(key, path)
             module = importlib.util.module_from_spec(spec)
             # Read source explicitly: same-second upgrades must not reuse stale bytecode.
             source = spec.loader.get_source(key)
             exec(compile(source, path, 'exec', dont_inherit=True), module.__dict__)
-            if getattr(module, 'PLUGIN_VERSION', '') != '0.1.15':
+            if getattr(module, 'PLUGIN_VERSION', '') != '0.1.16':
                 raise ValueError('服务版本不匹配，请重新打开插件')
             module._source_signature = signature
             sys.modules[key] = module
@@ -833,6 +834,16 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
             raise ValueError('站点名称不正确')
         return value
 
+    @staticmethod
+    def __report_arg(get, name, default=None):
+        # Some panel argument dictionaries return None for a missing attribute.
+        return get.get(name, default) if isinstance(get, dict) else getattr(get, name, default)
+
+    def __ip_evidence_scope(self, get):
+        site = self.__report_arg(get, 'siteName', '')
+        days = self.__repeat_page(self.__report_arg(get, 'days', 7), 30)
+        return days, '' if site == '' else self.__endpoint_site_name(site)
+
     def __checked_nginx_reload(self):
         self.__reload_panel_nginx()
 
@@ -1289,7 +1300,7 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
         return module
 
     def __repeat_ban_store(self):
-        return self.__ban_store_module().BanEscalationStore(self.__path + 'repeat_bans.json')
+        return self.__ban_store_module().BanEscalationStore(os.path.join(self.__path, '.repeat-bans', 'repeat_bans.json'))
 
     def __risk_store(self):
         return self.__ban_store_module().ScopedBanStore(self.__path + 'manual_site_bans.json')
@@ -1895,6 +1906,18 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
         if site == '' and not history:
             site = None
         return ip, site
+
+    def get_quick_ban_context(self, get):
+        """Read the write precondition, not a snapshot of current enforcement."""
+        try:
+            with self.__endpoint_transaction(create=False):
+                configuration = self.__ban_configuration()
+                if configuration['white_intervals'] is None:
+                    raise ValueError('invalid whitelist')
+                return dict(status=True, config_revision=configuration['revision'],
+                            sites=sorted(configuration['sites']))
+        except (OSError, ValueError, TypeError, RecursionError):
+            return public.returnMsg(False, '无法核验快捷封禁配置或 IP 白名单，请检查配置后重试。')
 
     def get_active_bans(self, get):
         try:
@@ -3769,57 +3792,154 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
         for offset, line in self.__bounded_log_rows(path, budget):
             yield line
 
-    def __bounded_waf_files(self, log_dir, dates, site_name, budget):
-        candidates = []
+    def __named_evidence_files(self, log_dir, dates, site_name, budget):
+        import stat
+        for date in dates:
+            if time.monotonic() > budget['deadline']:
+                budget['partial'] = True
+                break
+            name = site_name + '_' + date + '.log'
+            path = os.path.join(log_dir, name)
+            try:
+                if not stat.S_ISREG(os.lstat(path).st_mode):
+                    continue
+                if os.name == 'nt' and os.path.basename(os.path.realpath(path)) != name:
+                    continue  # A case-insensitive lookup must not widen the site.
+            except FileNotFoundError:
+                continue  # Absent days are normal; the caller rechecks the root.
+            except OSError:
+                budget['partial'] = True
+                continue
+            yield date, site_name, path
+
+    def __waf_file_entries(self, log_dir, dates, site_name, budget, evidence):
+        day_files = {date + '.log': date for date in dates}
         try:
-            # The directory enumeration itself is bounded too.
             with os.scandir(log_dir) as entries:
                 for number, entry in enumerate(entries):
                     if number >= 4096 or time.monotonic() > budget['deadline']:
                         budget['partial'] = True
                         break
-                    name = entry.name
-                    for date in dates:
-                        suffix = '_' + date + '.log'
-                        if name.endswith(suffix):
-                            site = name[:-len(suffix)]
-                            if (not site_name or site == site_name) and entry.is_file(follow_symlinks=False):
-                                candidates.append((date, site, entry.path))
-                            break
+                    site, sep, day_file = entry.name.rpartition('_')
+                    if not sep or day_file not in day_files or (site_name and site != site_name):
+                        continue
+                    if evidence:
+                        try:
+                            self.__endpoint_site_name(site)
+                        except ValueError:
+                            continue
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            yield day_files[day_file], site, entry.path
+                    except OSError:
+                        if not evidence:
+                            raise
+                        budget['partial'] = True
         except OSError:
             budget['partial'] = True
-        candidates.sort(reverse=True)
+
+    def __bounded_waf_files(self, log_dir, dates, site_name, budget, evidence=False, site_options=None):
+        import stat
+        if evidence:
+            try:
+                root = os.path.abspath(log_dir)
+                before = self.__no_link_path(root)
+                if not stat.S_ISDIR(before.st_mode):
+                    raise ValueError('不是日志目录')
+                entries = (self.__named_evidence_files(root, dates, site_name, budget) if site_name
+                           else self.__waf_file_entries(root, dates, '', budget, True))
+                candidates = sorted(entries, reverse=True)
+                if not os.path.samestat(before, os.lstat(root)):
+                    raise ValueError('日志目录已变更')
+            except (OSError, ValueError):
+                budget['partial'] = True
+                if site_options is not None:
+                    budget['site_options_partial'] = True
+                return []
+        else:
+            candidates = sorted(self.__waf_file_entries(log_dir, dates, site_name, budget, False), reverse=True)
+        if site_options is not None:
+            site_options.update(site for _, site, _ in candidates)
+            if not site_name and budget['partial']:
+                budget['site_options_partial'] = True
         if len(candidates) > self.LEGACY_LOG_MAX_FILES:
             budget['partial'] = True
         return candidates[:self.LEGACY_LOG_MAX_FILES]
 
-    def __merged_waf_rows(self, candidates, budget):
-        # Sort the bounded sample itself: worker append order need not match event time.
-        sample = []
+    def __ip_report_rows(self, candidates, budget, evidence):
+        opener = self.__open_regular_file if evidence else None
         for date, site, path in candidates:
-            for offset, raw in self.__bounded_log_rows(path, budget):
-                try:
-                    row = json.loads(raw)
-                    if type(row) is list and len(row) >= 6 and type(row[0]) is str:
-                        sample.append((row, offset, raw, site, date))
-                except (ValueError, TypeError):
-                    continue
+            if evidence and (budget['scanned_lines'] >= self.LEGACY_LOG_MAX_LINES
+                             or budget['scanned_bytes'] >= self.LEGACY_LOG_MAX_BYTES
+                             or time.monotonic() > budget['deadline']):
+                budget['partial'] = True
+                break
+            try:
+                for offset, raw in self.__bounded_log_rows(path, budget, opener=opener):
+                    try:
+                        row = json.loads(raw)
+                        if type(row) is not list or len(row) < 6:
+                            raise ValueError('invalid log row')
+                        ip = self.__runtime_ip_identity(row[1]) if evidence else str(row[1])
+                        if evidence and (ip is None or type(row[0]) is not str or type(row[5]) is not str):
+                            raise ValueError('invalid evidence row')
+                    except (ValueError, TypeError, RecursionError):
+                        if evidence:
+                            budget['invalid_lines'] += 1
+                            budget['partial'] = True
+                        continue
+                    yield ip, row, offset, raw, site, date
+            except ValueError:
+                if not evidence:
+                    raise
+                # The read-only opener rejected a path that changed since discovery.
+                budget['partial'] = True
+
+    def __merged_waf_rows(self, candidates, budget, evidence_ip=None):
+        # Sort the bounded sample itself: worker append order need not match event time.
+        if evidence_ip is not None:
+            sample = [(row, offset, raw, site, date)
+                      for ip, row, offset, raw, site, date in self.__ip_report_rows(candidates, budget, True)
+                      if ip == evidence_ip]
+        else:
+            sample = []
+            for date, site, path in candidates:
+                for offset, raw in self.__bounded_log_rows(path, budget):
+                    try:
+                        row = json.loads(raw)
+                        if type(row) is list and len(row) >= 6 and type(row[0]) is str:
+                            sample.append((row, offset, raw, site, date))
+                    except (ValueError, TypeError):
+                        continue
         sample.sort(key=lambda item: (item[0][0], item[3], item[1]), reverse=True)
         yield from sample
 
     def get_report_search(self, get):
         """Search WAF request logs and return structured rows for manual review."""
-        log_dir = '/www/wwwlogs/free_waf_log/'
+        log_dir = self.__free_waf_log_dir
+        unspecified = object()
+        mode = self.__report_arg(get, 'ip_match', unspecified)
+        canonical = mode is not unspecified
+        if canonical:
+            if type(mode) is not str or mode != 'canonical':
+                return public.returnMsg(False, 'IP 证据查询的匹配模式不正确。')
+            ip = self.__runtime_ip_identity(self.__report_arg(get, 'ip'))
+            if ip is None:
+                return public.returnMsg(False, 'IP 证据查询需要有效的单个 IP 地址。')
+            try:
+                days, siteName = self.__ip_evidence_scope(get)
+            except ValueError:
+                return public.returnMsg(False, 'IP 证据查询的站点或天数不正确。')
+        else:
+            days = self.__report_arg(get, 'days', 7)  # __date_list retains legacy coercion and clamping.
+            siteName = str(self.__report_arg(get, 'siteName', '') or '').strip()
+            ip = str(self.__report_arg(get, 'ip', '') or '').strip()
         try:
-            days = int(getattr(get, 'days', 7))
-        except:
-            days = 7
-        try:
-            p = int(getattr(get, 'p', 1))
+            p = int(self.__report_arg(get, 'p', 1))
         except:
             p = 1
         try:
-            page_size = int(getattr(get, 'limit', 50))
+            page_size = int(self.__report_arg(get, 'limit', 50))
         except:
             page_size = 50
         if p < 1:
@@ -3828,28 +3948,28 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
             page_size = 10
         if page_size > 200:
             page_size = 200
-        siteName = str(getattr(get, 'siteName', '') or '').strip()
-        ip = str(getattr(get, 'ip', '') or '').strip()
-        uri = str(getattr(get, 'uri', '') or '').strip().lower()
-        ruleType = str(getattr(get, 'ruleType', '') or '').strip().lower()
-        keyword = str(getattr(get, 'keyword', '') or '').strip().lower()
+        uri = str(self.__report_arg(get, 'uri', '') or '').strip().lower()
+        ruleType = str(self.__report_arg(get, 'ruleType', '') or '').strip().lower()
+        keyword = str(self.__report_arg(get, 'keyword', '') or '').strip().lower()
         escape_guard = html.escape('', quote=True)
 
         rows = []
         total = 0
         budget = self.__legacy_log_budget()
-        if not os.path.exists(log_dir):
+        if canonical:
+            budget.update(requested_days=days, invalid_lines=0)
+        elif not os.path.exists(log_dir):
             return dict(rows=[], total=0, p=p, limit=page_size, has_more=False,
                         total_exact=True, coverage=self.__legacy_log_coverage(budget),
                         summary={'matched': 0})
 
-        files = self.__bounded_waf_files(log_dir, self.__date_list(days), siteName, budget)
-        records = self.__merged_waf_rows(files, budget)
+        files = self.__bounded_waf_files(log_dir, self.__date_list(days), siteName, budget, evidence=canonical)
+        records = self.__merged_waf_rows(files, budget, evidence_ip=ip if canonical else None)
         has_more = False
         try:
             for row, offset, raw_line, site, matched_date in records:
                 source_text = (' '.join(str(x) for x in row) + ' ' + site).lower()
-                if ip and str(row[1]) != ip:
+                if not canonical and ip and str(row[1]) != ip:
                     continue
                 if uri and uri not in str(row[3]).lower():
                     continue
@@ -3862,6 +3982,8 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                     continue
                 if len(rows) >= page_size:
                     has_more = True
+                    if canonical:
+                        continue  # The bounded sample was already read; count the remaining matches.
                     budget['partial'] = True
                     break
                 item = self.__parse_waf_log_row(row, site, matched_date, 0, raw_line)
@@ -4068,16 +4190,28 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                 limit = max(10, min(200, int(getattr(get, 'limit', 80))))
             except (TypeError, ValueError):
                 return public.returnMsg(False, '报表参数不正确。')
-            key = json.dumps(['security-v012-history', self.__path, operation.__name__,
+            history_only = (operation.__name__ in ('get_overview_report', 'get_report_dashboard_summary')
+                            and str(getattr(get, 'history_only', '')) == '1')
+            namespace = 'security-history-only-v1' if history_only else 'security-v012-history'
+            key = json.dumps([namespace, self.__path, operation.__name__,
                               time.strftime('%Y-%m-%d'), days, limit])
             force = str(getattr(get, 'force', '')).lower() in ('1', 'true')
-            params = SimpleNamespace(days=days, limit=limit)
+            params = SimpleNamespace(days=days, limit=limit, history_only=history_only)
             store = getattr(self, '_security_reports', security_reports)
             try:
                 result = store.get(key, lambda: operation(self, params), force=force)
             except OSError:
                 return public.returnMsg(False, '报表缓存暂不可用，请检查磁盘和目录权限后重试。')
             if not isinstance(result, dict) or result.get('status') is False:
+                return result
+            if history_only:
+                result['history_only'] = True
+                result['summary']['active_bans'] = None
+                if operation.__name__ == 'get_overview_report':
+                    result.pop('_blocked_history', None)
+                    result['active_bans'] = None
+                    result['blocked_ips'] = [dict(row, active=None) for row in result['blocked_ips']
+                                             if row.get('total_count', 0) > 0]
                 return result
             history = result.pop('_blocked_history', result.get('blocked_ips', []))
             if result.get('cached') and operation.__name__ == 'get_overview_report':
@@ -4152,8 +4286,9 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
         today_str = time.strftime('%Y-%m-%d', time.localtime())
         day_ago = time.time() - 86400
         first_seen_ts = 0
-        active_ips, active_identities = self.__runtime_ip_snapshot()
-        active_count = len(active_identities)
+        history_only = get.history_only
+        active_ips, active_identities = ((), ()) if history_only else self.__runtime_ip_snapshot()
+        active_count = None if history_only else len(active_identities)
         _geo = None
         _geo_cache = {}
         _geo_type = None
@@ -4307,7 +4442,7 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                             'total_count': 0,
                             'last_time': '',
                             'reason': '',
-                            'active': identity in active_identities
+                            'active': None if history_only else identity in active_identities
                         }
                     blocked_map[identity]['total_count'] += 1
                     try:
@@ -4320,13 +4455,11 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                         blocked_map[identity]['_last_ts'] = row_ts
                         blocked_map[identity]['last_time'] = self.__safe_text(time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(row_ts)))
                         blocked_map[identity]['reason'] = self.__safe_text(row[5])
-                    blocked_map[identity]['active'] = blocked_map[identity]['active'] or identity in active_identities
                 fp.close()
             except:
                 pass
-        # Retain bounded historical aggregates before adding current runtime-only
-        # rows or selecting the visible top ten. Cache hits join live state again.
-        blocked_history = list(blocked_map.values())
+        # Only the legacy cache needs all groups to rejoin a later runtime snapshot.
+        history_fields = {} if history_only else {'_blocked_history': list(blocked_map.values())}
         for ip in sorted(active_ips):
             identity = self.__runtime_ip_identity(ip)
             if identity not in blocked_map:
@@ -4382,7 +4515,7 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
             'dynamics': dynamics,
             'top_rules': top_rules,
             'blocked_ips': blocked_ips,
-            '_blocked_history': blocked_history,
+            **history_fields,
             'attack_regions': attack_regions,
             'attack_geography': attack_geography,
             'active_bans': active_count,
@@ -4632,8 +4765,7 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                     fp.close()
                 except:
                     pass
-        _, active_identities = self.__runtime_ip_snapshot()
-        active_bans = len(active_identities)
+        active_bans = None if get.history_only else len(self.__runtime_ip_snapshot()[1])
         return {
             'status': True,
             'checked_at': time.strftime('%Y-%m-%d %H:%M:%S', time.localtime()),
@@ -4701,49 +4833,89 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
         )
 
 
+    def __ip_evidence_sites(self, options, dates, site_name, budget):
+        if site_name and not budget['site_options_partial']:
+            # Discovery for the selector uses only the time remaining after the
+            # scoped read. Its errors cannot turn complete selected data partial.
+            listing = dict(deadline=budget['deadline'], partial=False)
+            options.update(site for _, site, _ in self.__waf_file_entries(
+                self.__free_waf_log_dir, dates, '', listing, evidence=True))
+            budget['site_options_partial'] = listing['partial']
+        try:
+            sites, _ = self.__ban_read_json('site.json')
+            if type(sites) is not dict or len(sites) > 5000:
+                raise ValueError('站点列表超出预算或格式不正确')
+            for site, settings in sites.items():
+                try:
+                    if type(settings) is not dict:
+                        raise ValueError('站点配置不正确')
+                    options.add(self.__endpoint_site_name(site))
+                except ValueError:
+                    budget['site_options_partial'] = True
+        except (OSError, ValueError, RecursionError):
+            budget['site_options_partial'] = True
+
     def get_ip_stats(self, get):
         """解析 WAF 攻击日志，返回 Top 50 攻击 IP"""
-        import collections, datetime
-        try:
-            days = int(getattr(get, 'days', 7))
-        except:
-            days = 7
-        log_dir = '/www/wwwlogs/free_waf_log/'
-        ip_counts  = collections.Counter()
-        ip_details = {}
+        import collections
+        log_dir = self.__free_waf_log_dir
         budget = self.__legacy_log_budget()
-        for date, site, fpath in self.__bounded_waf_files(log_dir, self.__date_list(days), '', budget):
-            for offset, line in self.__bounded_log_rows(fpath, budget):
-                try:
-                    row = json.loads(line)
-                    if type(row) is not list or len(row) < 6:
-                        continue
-                    ip, rule_type = str(row[1]), str(row[5])
-                    ip_counts[ip] += 1
-                    if ip not in ip_details:
-                        ip_details[ip] = {'count': 0, 'types': {}, 'last_time': '', 'sites': set()}
-                    detail = ip_details[ip]
-                    detail['count'] += 1
-                    detail['last_time'] = max(detail['last_time'], str(row[0]))
-                    detail['sites'].add(site)
-                    detail['types'][rule_type] = detail['types'].get(rule_type, 0) + 1
-                except (ValueError, TypeError):
-                    continue
-        store = self.__ban_store()
-        if store:
-            banned_set = set(store.active_exact_ips())
+        unspecified = object()
+        view = self.__report_arg(get, 'view', unspecified)
+        evidence = view == 'evidence'
+        if evidence:
+            try:
+                days, site_name = self.__ip_evidence_scope(get)
+            except ValueError:
+                return public.returnMsg(False, 'IP 证据的站点或天数不正确。')
+            budget.update(requested_days=days, site_options_partial=False, rows_limited=False, invalid_lines=0)
+            dates = self.__date_list(days)
+            site_options = set()
+            files = self.__bounded_waf_files(log_dir, dates, site_name, budget, evidence=True, site_options=site_options)
+        elif view is unspecified:
+            try:
+                days = int(self.__report_arg(get, 'days', 7))
+            except (ValueError, TypeError, OverflowError):
+                days = 7
+            files = self.__bounded_waf_files(log_dir, self.__date_list(days), '', budget)
         else:
-            iplist = self.__get_rule('ip_black') or []
-            banned_set = set()
-            now = time.time()
-            for item in iplist:
-                try:
-                    if len(item) >= 3 and now > int(item[2]):
-                        continue
-                    if len(item) >= 2 and item[0] == item[1]:
-                        banned_set.add('.'.join(map(str, item[0])))
-                except:
-                    pass
+            return public.returnMsg(False, 'IP 统计视图不正确。')
+        ip_counts = collections.Counter()
+        ip_details = {}
+        for ip, row, _, _, site, _ in self.__ip_report_rows(files, budget, evidence):
+            try:
+                rule_type, timestamp = str(row[5]), str(row[0])
+            except (ValueError, TypeError, RecursionError):
+                continue
+            ip_counts[ip] += 1
+            if ip not in ip_details:
+                ip_details[ip] = {'types': {}, 'last_time': '', 'sites': set()}
+            detail = ip_details[ip]
+            detail['last_time'] = max(detail['last_time'], timestamp)
+            detail['sites'].add(site)
+            detail['types'][rule_type] = detail['types'].get(rule_type, 0) + 1
+        if evidence:
+            self.__ip_evidence_sites(site_options, dates, site_name, budget)
+            if site_name and site_name not in site_options:
+                return dict(status=False, msg='未在配置或所选日期的可读日志中确认该站点。',
+                            view=view, site=site_name, rows=[], site_options=[],
+                            coverage=self.__legacy_log_coverage(budget))
+        else:
+            store = self.__ban_store()
+            if store:
+                banned_set = set(store.active_exact_ips())
+            else:
+                iplist = self.__get_rule('ip_black') or []
+                banned_set = set()
+                now = time.time()
+                for item in iplist:
+                    try:
+                        if len(item) >= 3 and now > int(item[2]):
+                            continue
+                        if len(item) >= 2 and item[0] == item[1]:
+                            banned_set.add('.'.join(map(str, item[0])))
+                    except:
+                        pass
         # IP geolocation via BT Panel GeoLite2 DB
         _geo = None
         try:
@@ -4769,14 +4941,21 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                 'count':     count,
                 'last_time': detail['last_time'],
                 'types':     detail['types'],
-                'sites':     list(detail['sites']),
-                'is_banned': ip in banned_set,
+                'sites':     sorted(detail['sites']) if evidence else list(detail['sites']),
                 'location':  location
             })
+            if evidence:
+                result[-1]['enforcement_ip'] = self.__ban_ip(ip)
+            else:
+                result[-1]['is_banned'] = ip in banned_set
         if _geo:
             try: _geo.close()
             except: pass
-        if str(getattr(get, 'include_coverage', '')) == '1':
+        if evidence:
+            budget['rows_limited'] = len(ip_counts) > 50
+            return dict(view=view, site=site_name, rows=result, coverage=self.__legacy_log_coverage(budget),
+                        site_options=sorted(site_options))
+        if str(self.__report_arg(get, 'include_coverage', '')) == '1':
             return dict(rows=result, coverage=self.__legacy_log_coverage(budget))
         return result
 

@@ -89,7 +89,9 @@ class RepeatBanPolicyTest(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
         self.site_path = self.root / 'site.json'
-        self.snapshot_path = self.root / 'repeat_bans.json'
+        self.snapshot_path = self.root / '.repeat-bans/repeat_bans.json'
+        self.snapshot_path.parent.mkdir()
+        self.snapshot([])
         self.config = {'fixture.example': {'open': True, 'cc': {'limit': 10}},
                        'other.example': {'open': False}}
         self.original = (json.dumps(self.config, ensure_ascii=False, indent=2) + '\r\n').encode('utf-8')
@@ -130,6 +132,7 @@ class RepeatBanPolicyTest(unittest.TestCase):
 
     def snapshot(self, rows):
         self.snapshot_path.write_bytes(json.dumps(dict(version=1, revision='a' * 32, bans=rows)).encode())
+        self.snapshot_path.chmod(0o600)
 
     def test_missing_policy_is_disabled_defaults_and_hashes_original_bytes(self):
         result = self.call('get_repeat_ban_policy', siteName='fixture.example')
@@ -1053,9 +1056,11 @@ class BanEscalationStoreTest(unittest.TestCase):
         data = dict(version=1, revision='a' * 32, bans=[record()] if rows is None else rows)
         data.update(changes)
         self.path.write_bytes(json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf-8'))
+        self.path.chmod(0o600)
 
-    def test_missing_snapshot_is_empty_and_does_not_create_a_file(self):
-        self.assertEqual(self.store().active_bans('fixture.example'), [])
+    def test_missing_snapshot_is_unavailable_and_does_not_create_a_file(self):
+        with self.assertRaises(FileNotFoundError):
+            self.store().active_bans('fixture.example')
         self.assertFalse(self.path.exists())
 
     def test_expired_and_other_site_rows_are_filtered_without_pruning(self):

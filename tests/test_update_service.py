@@ -163,7 +163,7 @@ class UpdateServiceTest(unittest.TestCase):
     def test_version_and_bridge_contract_includes_published_prereleases(self):
         result = self.service.check()
         self.assertTrue(result['status'], result)
-        self.assertEqual(updater.PLUGIN_VERSION, '0.1.15')
+        self.assertEqual(updater.PLUGIN_VERSION, '0.1.16')
         self.assertEqual(result['current_version'], '0.1')
         self.assertEqual(result['latest_version'], '0.1.1')
         self.assertEqual(result['tag'], 'v0.1.1')
@@ -904,7 +904,8 @@ class UpdateServiceTest(unittest.TestCase):
                 mock.patch.object(self.service, '_production'), \
                 mock.patch.object(self.service, '_command', return_value=(0, b'')) as command:
             self.assertEqual(self.service._run_installer(self.plugin), 0)
-        self.assertEqual(command.call_args.args[0], ['/bin/bash', str(self.plugin / 'install.sh'), 'install'])
+        args, _ = command.call_args
+        self.assertEqual(args[0], ['/bin/bash', str(self.plugin / 'install.sh'), 'install'])
 
     def test_future_upgrade_executes_new_package_installer_not_old_version(self):
         self.write(self.plugin / 'info.json', json.dumps({'name': 'free_waf', 'versions': '0.1.1'}).encode())

@@ -141,7 +141,7 @@ class EndpointPolicyRemovalTest(unittest.TestCase):
                     self.assertFalse(result['policy']['enabled'])
                     self.assertEqual(self.path.read_bytes(), original)
             self.assertTrue(opened.call_args_list)
-            self.assertTrue(all(Path(call.args[0]) == self.path for call in opened.call_args_list))
+            self.assertTrue(all(Path(args[0]) == self.path for args, _ in opened.call_args_list))
         self.write(self.config)
         self.assert_history_preserved()
         self.public.writeFile.assert_not_called()

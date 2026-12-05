@@ -181,7 +181,7 @@ local function fixture(kernel)
         assert(not path:match('%.lock$'), 'never unlink lock inode')
         kernel.files[path],kernel.metadata[path]=nil,nil; return true
     end}
-    local helpers = {'read_file','read_file_body','write_file','runtime_file_stat','runtime_lock_metadata','repeat_ban_lock','repeat_ban_unlock',
+    local helpers = {'read_file','read_file_body','write_file','runtime_file_stat','runtime_lock_metadata','repeat_ban_ffi','repeat_ban_lock','repeat_ban_unlock',
         'runtime_atomic_write','with_ip_black_lock','total_log_path','total_log_warning','total_log_schedule',
         'total_log_flush','total_log_worker_init','inc_log','scan_abuse_policy','scan_abuse_target','scan_abuse_event','write_log','get_boundary','is_form_request','read_request_body','post','url_rule_ex','add_ip_black_exact',
         'is_runtime_ban_ipv4','is_runtime_ban_ip','endpoint_normalize_ip','cc_state_identity','clear_cc_state',

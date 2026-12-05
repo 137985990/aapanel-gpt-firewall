@@ -134,19 +134,19 @@ class SecurityBoundaryTest(unittest.TestCase):
                 result = self.backend.scan([str(path) for path in paths], [marker])
         self.assertEqual(result, [{str(path): marker} for path in paths])
         spawn.assert_called_once()
-        argv = spawn.call_args.args[0]
+        args, options = spawn.call_args
+        argv = args[0]
         self.assertEqual(argv[:5], [sys.executable, '-I', '-S', '-B', '-c'])
         self.assertEqual(len(argv), 6)
         self.assertEqual(argv[5], self.backend.SCAN_REGEX_WORKER)
         self.assertNotIn(marker, ' '.join(argv))
         self.assertNotIn(str(self.root), ' '.join(argv))
-        options = spawn.call_args.kwargs
         self.assertIs(options['shell'], False)
         self.assertEqual(options['stdin'], subprocess.PIPE)
         self.assertEqual(options['stdout'], subprocess.PIPE)
         self.assertEqual(options['stderr'], subprocess.DEVNULL)
         self.assertIs(options['close_fds'], True)
-        sent = processes[0].communicate.call_args.kwargs
+        _, sent = processes[0].communicate.call_args
         self.assertEqual(json.loads(sent['input']), dict(files=[marker, marker], rules=[marker]))
         self.assertEqual(sent['timeout'], self.backend.SCAN_REGEX_SECONDS)
 
@@ -368,12 +368,12 @@ class SecurityBoundaryTest(unittest.TestCase):
                 try:
                     module = self.backend._free_waf_main__local_service(name)
                 except ValueError as exc:
-                    self.fail('v0.1.15 service rejected: ' + str(exc))
-                self.assertEqual(module.PLUGIN_VERSION, '0.1.15')
+                    self.fail('v0.1.16 service rejected: ' + str(exc))
+                self.assertEqual(module.PLUGIN_VERSION, '0.1.16')
                 module.PLUGIN_VERSION = '0.1.2'
                 refreshed = self.backend._free_waf_main__local_service(name)
                 self.assertIsNot(module, refreshed)
-                self.assertEqual(refreshed.PLUGIN_VERSION, '0.1.15')
+                self.assertEqual(refreshed.PLUGIN_VERSION, '0.1.16')
 
 
 if __name__ == '__main__':

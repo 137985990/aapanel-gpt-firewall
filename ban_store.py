@@ -211,7 +211,7 @@ class BanEscalationStore:
     REASONS = {'cc', 'registration_abuse_verify', 'registration_abuse_register',
                'endpoint_limit', '404_flood', 'scan_abuse'}
 
-    def __init__(self, snapshot_path='/www/server/free_waf/repeat_bans.json', now_fn=None):
+    def __init__(self, snapshot_path='/www/server/free_waf/.repeat-bans/repeat_bans.json', now_fn=None):
         self.snapshot_path = Path(os.path.abspath(snapshot_path))
         self.now_fn = now_fn or (lambda: int(time.time()))
 
@@ -240,12 +240,16 @@ class BanEscalationStore:
                     or getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)):
                 raise ValueError('快照路径不允许符号链接')
 
+    @staticmethod
+    def _readable_mode(mode):
+        return mode == 0o600
+
     def _read_bytes(self):
         path = self.snapshot_path
         self._no_links(path.parent)
         before = path.lstat()
-        if not stat.S_ISREG(before.st_mode):
-            raise ValueError('快照不是普通文件')
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise ValueError('快照不是独占普通文件')
         flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
         if os.open in os.supports_dir_fd and hasattr(os, 'O_NOFOLLOW'):
             directory = os.open(os.sep, os.O_RDONLY | os.O_DIRECTORY)
@@ -262,9 +266,11 @@ class BanEscalationStore:
         try:
             info = os.fstat(descriptor)
             self._no_links(path)
-            if (not stat.S_ISREG(info.st_mode)
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                     or (before.st_dev, before.st_ino) != (info.st_dev, info.st_ino)):
                 raise ValueError('快照文件已变更')
+            if os.name == 'posix' and not self._readable_mode(stat.S_IMODE(info.st_mode)):
+                raise ValueError('快照权限不符合执行端要求')
             if info.st_size > self.MAX_BYTES:
                 raise ValueError('快照超过 1 MiB 上限')
             with os.fdopen(descriptor, 'rb', closefd=False) as stream:
@@ -300,10 +306,8 @@ class BanEscalationStore:
         return dict(row)
 
     def read_snapshot(self):
-        try:
-            body = self._read_bytes()
-        except FileNotFoundError:
-            return dict(version=1, revision='0' * 32, bans=[])
+        # Installation seeds even an empty store. Missing data is not a verified zero.
+        body = self._read_bytes()
         try:
             snapshot = json.loads(body.decode('utf-8'), object_pairs_hook=self._unique_object)
             if (type(snapshot) is not dict or set(snapshot) != {'version', 'revision', 'bans'}
@@ -483,6 +487,11 @@ class ScopedBanStore(BanEscalationStore):
     def __init__(self, snapshot_path, now_fn=None):
         super().__init__(snapshot_path, now_fn=now_fn)
         self._lock = threading.RLock()
+
+    @staticmethod
+    def _readable_mode(mode):
+        # Manual bans are published by the panel for Nginx to read, never to edit.
+        return not (mode & 0o022)
 
     @staticmethod
     def _no_links(path):

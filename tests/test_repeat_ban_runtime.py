@@ -27,8 +27,24 @@ class RepeatBanRuntimeTest(unittest.TestCase):
             root.chmod(0o755)
             (root / 'logs').mkdir()
             runtime = root / 'runtime'
-            runtime.mkdir(mode=0o777)
-            runtime.chmod(0o777)  # The disposable Nginx worker must write only its fixture snapshot.
+            runtime.mkdir(mode=0o755)
+            state = runtime / '.repeat-bans'
+            state.mkdir(mode=0o700)
+            snapshot_file = state / 'repeat_bans.json'
+            snapshot_file.write_text(json.dumps(dict(version=1, revision='0' * 32, bans=[])))
+            lock_path = state / '.repeat-bans.lock'
+            lock_path.touch(mode=0o600)
+            history_file = runtime / 'drop_ip.log'
+            history_file.touch(mode=0o600)
+            worker = ''
+            if os.geteuid() == 0:
+                import pwd
+                import grp
+                account = pwd.getpwnam('nobody')
+                worker = 'user %s %s;\n' % (account.pw_name, grp.getgrgid(account.pw_gid).gr_name)
+                for item in (state, snapshot_file, lock_path, history_file):
+                    os.chown(str(item), account.pw_uid, account.pw_gid)
+            snapshot_file.chmod(0o600)
             (runtime / 'rule').mkdir()
             (runtime / 'html').mkdir()
             config = {'open': True, 'log': False,
@@ -79,7 +95,7 @@ class RepeatBanRuntimeTest(unittest.TestCase):
                 '/www/server/free_waf/.health-no-content', str(root / 'empty')).replace(
                 '127.0.0.1:39091', '127.0.0.1:' + str(port))
             conf = root / 'nginx.conf'
-            conf.write_text('pid ' + str(root / 'nginx.pid') + ';\nerror_log ' + str(root / 'error.log') + ' notice;\n'
+            conf.write_text(worker + 'pid ' + str(root / 'nginx.pid') + ';\nerror_log ' + str(root / 'error.log') + ' notice;\n'
                 'worker_processes 2; events { worker_connections 32; } http {\n'
                 'keepalive_timeout 0; keepalive_requests 1;\n' + managed +
                 'server { listen 127.0.0.1:' + str(port) + '; server_name fixture.example; access_log off;\n'
@@ -165,9 +181,12 @@ class RepeatBanRuntimeTest(unittest.TestCase):
                         time.sleep(1.15)
                     self.assertEqual(request()[0], 200)
                     self.assertEqual(request()[0], 403)
-                snapshot_file = runtime / 'repeat_bans.json'
                 snapshot = json.loads(snapshot_file.read_text())
-                self.assertEqual(len(snapshot['bans']), 1)
+                self.assertEqual(len(snapshot['bans']), 1, 'five independent bans must persist with read-only program files')
+                self.assertFalse((runtime / '.repeat-bans.lock').exists())
+                self.assertFalse((runtime / 'repeat_bans.json').exists())
+                self.assertEqual(runtime.stat().st_mode & 0o777, 0o755)
+                self.assertEqual(snapshot_file.stat().st_mode & 0o777, 0o600)
                 record = snapshot['bans'][0]
                 self.assertEqual(record['site'], 'fixture.example')
                 self.assertEqual(record['trigger_count'], 5)
@@ -180,7 +199,6 @@ class RepeatBanRuntimeTest(unittest.TestCase):
                     self.assertIn(b'fixture rejection', body)
                 self.assertEqual(json.loads(snapshot_file.read_text()), snapshot)
                 import fcntl
-                lock_path = runtime / '.repeat-bans.lock'
                 self.assertTrue(lock_path.is_file(), 'runtime must use a fixed file lock')
                 self.assertEqual(lock_path.stat().st_mode & 0o777, 0o600)
                 with lock_path.open('rb') as held:

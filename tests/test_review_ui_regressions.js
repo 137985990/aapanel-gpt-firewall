@@ -128,7 +128,11 @@ function config(waf, marker) {
   return result;
 }
 function ip(value = '192.0.2.10', site = 'a.example') {
-  return { ip: value, count: 3, last_time: '2026-10-23 12:00:00', sites: [site], types: { cc: 3 }, is_banned: false };
+  return { ip:'192.0.2.10', location:value, count:3, last_time:'2026-10-23 12:00:00', sites:[site], types:{cc:3} };
+}
+function statsResponse(kind,rows,coverage={partial:false},site='') {
+  if(kind==='uri') return {rows,coverage};
+  return {view:'evidence',site,rows,coverage,site_options:[...new Set(rows.flatMap(row=>row.sites))]};
 }
 function uri(value) { return { uri: value, count: 2, last_time: '2026-10-23 12:00:00', sites: ['a.example'], types: { args: 2 } }; }
 function switchEvent(table) { return table.config.find(column => column.fid === 'open').event; }
@@ -257,23 +261,24 @@ test('R01: CDN dialog opened for A cannot add a header after switching to B', ()
   assert.equal(h.of('add_site_cdn_header').length, 0);
 });
 
-test('R13: empty IP results clear sort cache, site options and bulk targets', () => {
-  const h = harness(); h.waf.render_ip_stats(); h.of('get_ip_stats').at(-1).resolve([ip()]);
-  h.waf.render_ip_stats(); h.of('get_ip_stats').at(-1).resolve([]);
+test('R13: empty IP evidence clears sort cache, old site options and row actions', () => {
+  const h = harness(); h.waf.render_ip_stats(); h.of('get_ip_stats').at(-1).resolve(statsResponse('ip',[ip()]));
+  h.waf.render_ip_stats(); h.of('get_ip_stats').at(-1).resolve(statsResponse('ip',[]));
   h.fire('#ipstats_sort_count'); h.fire('#ipstats_ban_all');
   assert.doesNotMatch(h.$('#ipstats_tbody').html(), /192\.0\.2\.10/);
   assert.equal(h.waf._ipstats_data.length, 0);
-  assert.equal((h.$('#ipstats_ban_all').data('ips') || []).length, 0);
+  assert.doesNotMatch(h.$('#ipstats_tbody').html(),/data-action=/);
   assert.doesNotMatch(h.$('#ipstats_site_filter').html(), /a\.example/);
   assert.equal(h.dialogs.length, 0);
 });
 
-test('R13: empty filtered IP results and fully banned results clear bulk targets', () => {
-  const h = harness(); h.waf.render_ip_stats(); h.of('get_ip_stats').at(-1).resolve([ip()]);
+test('R13: empty scoped evidence cannot borrow old targets or legacy ban flags', () => {
+  const h = harness(); h.waf.render_ip_stats(); h.of('get_ip_stats').at(-1).resolve(statsResponse('ip',[{...ip(), is_banned:true}]));
+  assert.doesNotMatch(h.$('#ipstats_tbody').html(),/已封禁|ipstats_unban/);
   h.$('#ipstats_site_filter').val('absent.example'); h.fire('#ipstats_site_filter', 'change');
-  assert.equal((h.$('#ipstats_ban_all').data('ips') || []).length, 0);
-  h.$('#ipstats_site_filter').val(''); h.waf._ipstats_data[0].is_banned = true; h.waf.render_ip_stats_table();
-  assert.equal((h.$('#ipstats_ban_all').data('ips') || []).length, 0);
+  const req=h.of('get_ip_stats').at(-1);
+  assert.equal(req.options.data.siteName,'absent.example'); req.resolve(statsResponse('ip',[],{partial:false},'absent.example'));
+  assert.equal(h.waf._ipstats_current.length,0); assert.doesNotMatch(h.$('#ipstats_tbody').html(),/data-action=/);
 });
 
 for (const kind of ['ip', 'uri']) {
@@ -282,7 +287,7 @@ for (const kind of ['ip', 'uri']) {
   test('R18 integration: ' + kind + ' requests coverage and sorts only envelope rows', () => {
     const h = harness(); h.waf[render](); const request = h.of(method).at(-1);
     assert.equal(request.options.data.include_coverage, '1');
-    request.resolve({ rows: [row('sample-only')], coverage: { partial: true, scanned_lines: 80 } });
+    request.resolve(statsResponse(kind,[row('sample-only')],{partial:true,scanned_lines:80}));
     h.fire('#' + prefix + '_sort_count');
     assert.match(h.$('#' + prefix + '_tbody').html(), /sample-only/);
     assert.match(h.$('#' + prefix + '_summary').text(), /\u6709\u754c|\u6837\u672c/);
@@ -292,18 +297,18 @@ for (const kind of ['ip', 'uri']) {
   test('R14: ' + kind + ' late 30-day response cannot overwrite the 1-day result', () => {
     const h = harness(); h.$('#' + prefix + '_days').val('30'); h.waf[render](); const old = h.of(method).at(-1);
     h.$('#' + prefix + '_days').val('1'); h.waf[render](); const current = h.of(method).at(-1);
-    current.resolve([row('current-one-day')]); old.late([row('old-thirty-days')]);
+    current.resolve(statsResponse(kind,[row('current-one-day')])); old.late(statsResponse(kind,[row('old-thirty-days')]));
     assert.match(h.$('#' + prefix + '_tbody').html(), /current-one-day/);
     assert.doesNotMatch(h.$('#' + prefix + '_tbody').html(), /old-thirty-days/);
     assert.equal(old.aborted, true);
   });
   test('R14: ' + kind + ' same-range refresh rejects the older response', () => {
     const h = harness(); h.waf[render](); const old = h.of(method).at(-1);
-    h.waf[render](); h.of(method).at(-1).resolve([row('new-snapshot')]); old.late([row('old-snapshot')]);
+    h.waf[render](); h.of(method).at(-1).resolve(statsResponse(kind,[row('new-snapshot')])); old.late(statsResponse(kind,[row('old-snapshot')]));
     assert.match(h.$('#' + prefix + '_tbody').html(), /new-snapshot/);
   });
   test('R14: ' + kind + ' changing the range invalidates targets immediately', () => {
-    const h = harness(); h.waf[render](); h.of(method).at(-1).resolve([row('old-range-target')]);
+    const h = harness(); h.waf[render](); h.of(method).at(-1).resolve(statsResponse(kind,[row('old-range-target')]));
     h.$('#' + prefix + '_days').val('1'); h.fire('#' + prefix + '_days', 'change');
     assert.equal(h.of(method).at(-1).options.data.days, '1');
     assert.equal(h.waf['_' + prefix + '_data'].length, 0);
@@ -317,33 +322,37 @@ for (const kind of ['ip', 'uri']) {
     assert.equal(old.aborted, true);
     h.waf.refresh_data_total('ipstats');
     if (kind === 'uri') h.waf[render]();
-    h.of(method).at(-1).resolve([row('new-visit')]); old.late([row('old-visit')]); old.lateError();
+    h.of(method).at(-1).resolve(statsResponse(kind,[row('new-visit')])); old.late(statsResponse(kind,[row('old-visit')])); old.lateError();
     assert.match(h.$('#' + prefix + '_tbody').html(), /new-visit/);
   });
   test('R18 integration: ' + kind + ' empty envelope retains partial coverage after sorting', () => {
     const h = harness(); h.waf[render]();
-    h.of(method).at(-1).resolve({ rows: [], coverage: { partial: true, scanned_lines: 80 } });
+    h.of(method).at(-1).resolve(statsResponse(kind,[],{partial:true,scanned_lines:80}));
     h.fire('#' + prefix + '_sort_count');
     assert.match(h.$('#' + prefix + '_summary').text(), /\u4e0d\u4ee3\u8868\u5168\u91cf/);
     assert.equal(h.waf['_' + prefix + '_current'].length, 0);
   });
   test('R13/R14: ' + kind + ' range change and failed refresh cannot resurrect old targets', () => {
-    const h = harness(); h.waf[render](); h.of(method).at(-1).resolve([row('stale-target')]);
+    const h = harness(); h.waf[render](); h.of(method).at(-1).resolve(statsResponse(kind,[row('stale-target')]));
     h.$('#' + prefix + '_days').val('1'); h.waf[render]();
     h.fire('#' + prefix + '_sort_count');
     assert.doesNotMatch(h.$('#' + prefix + '_tbody').html(), /stale-target/);
     h.of(method).at(-1).reject(); h.fire('#' + prefix + '_sort_time');
     assert.equal(h.waf['_' + prefix + '_data'].length, 0);
-    assert.doesNotMatch(h.$('#' + prefix + '_site_filter').html(), /a\.example/);
-    if (kind === 'ip') assert.equal((h.$('#ipstats_ban_all').data('ips') || []).length, 0);
-    else assert.equal(h.waf._uristats_current.length, 0);
+    if (kind === 'ip') assert.doesNotMatch(h.$('#ipstats_tbody').html(), /data-action=/);
+    else assert.doesNotMatch(h.$('#uristats_site_filter').html(), /a\.example/);
+    assert.equal(h.waf['_'+prefix+'_current'].length,0);
   });
 }
 
-test('R13/R14: pending bulk confirmation cannot ban targets from a previous sample', () => {
-  const h = harness(); h.waf.render_ip_stats(); h.of('get_ip_stats').at(-1).resolve([ip()]);
-  h.fire('#ipstats_ban_all'); const confirmation = h.dialogs.at(-1);
-  h.waf.render_ip_stats(); h.of('get_ip_stats').at(-1).resolve([]); confirmation.yes();
+test('R13/R14: a retained single or bulk legacy control cannot mutate IPs from any sample', () => {
+  const h=harness(); h.waf.refresh_data_total('ipstats'); h.of('get_ip_stats').at(-1).resolve(statsResponse('ip',[ip()]));
+  for(const beforeRefresh of [true,false]){
+    if(!beforeRefresh){h.waf.render_ip_stats();h.of('get_ip_stats').at(-1).resolve(statsResponse('ip',[]));}
+    h.fire('#ipstats_ban_all','click',{ips:['192.0.2.10']}); h.fire('.ipstats_ban','click',{ip:'192.0.2.10'});
+    h.fire('.ipstats_unban','click',{ip:'192.0.2.10'});
+  }
+  assert.equal(h.dialogs.length,0); assert.equal(h.of('remove_permanent_ban').length,0);
   assert.equal(h.of('add_permanent_ban').length, 0);
 });
 
@@ -545,12 +554,14 @@ for (const kind of ['ip', 'uri']) for (const failure of ['timeout', 'backend', '
   else failed.reject();
   const message = h.$('#' + prefix + '_summary').text();
   assert.match(message, /\u5931\u8d25|\u8d85\u65f6|failed/);
-  for (const selector of ['sort_count', 'sort_time', 'site_filter']) h.fire('#' + prefix + '_' + selector, selector === 'site_filter' ? 'change' : 'click');
+  for (const selector of ['sort_count','sort_time']) h.fire('#' + prefix + '_' + selector);
+  if(kind==='uri') h.fire('#uristats_site_filter','change');
   assert.equal(h.$('#' + prefix + '_summary').text(), message);
   assert.match(h.$('#' + prefix + '_tbody').html(), /\u5931\u8d25|\u8d85\u65f6/);
-  h.waf[render](); h.fire('#' + prefix + '_sort_count');
+  if(kind==='ip') h.fire('#ipstats_site_filter','change'); else h.waf[render]();
+  assert.equal(h.of(method).length,2); h.fire('#' + prefix + '_sort_count');
   assert.doesNotMatch(h.$('#' + prefix + '_summary').text(), /\u6682\u65e0\u6570\u636e/);
-  h.of(method).at(-1).resolve([]); h.fire('#' + prefix + '_sort_count');
-  assert.match(h.$('#' + prefix + '_summary').text(), /\u6682\u65e0\u6570\u636e/);
+  h.of(method).at(-1).resolve(statsResponse(kind,[])); h.fire('#' + prefix + '_sort_count');
+  assert.match(h.$('#' + prefix + '_summary').text(), kind==='ip' ? /显示 0 个 IP/ : /暂无数据/);
   assert.doesNotMatch(h.$('#' + prefix + '_summary').text(), /\u5931\u8d25|\u8d85\u65f6|failed/);
 });

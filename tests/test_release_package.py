@@ -3,6 +3,7 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 import sys
@@ -24,13 +25,25 @@ class ReleasePackageTest(unittest.TestCase):
         spec.loader.exec_module(self.builder)
 
     def test_v011_packages_local_services_and_regressions(self):
-        self.assertEqual(self.builder.VERSION, '0.1.15')
+        self.assertEqual(self.builder.VERSION, '0.1.16')
         for name in ('website_statistics.py', 'update_service.py', 'docs/UPDATES.md'):
             self.assertIn(name, self.builder.PLUGIN_FILES)
         for name in ('tests/test_website_statistics.py', 'tests/test_update_service.py',
                      'tests/test_v011_integration.py', 'tests/test_statistics_v011.js',
-                     'tests/test_plugin_update_ui.js'):
+                     'tests/test_plugin_update_ui.js', 'tests/test_ip_evidence_workflow.js',
+                     'tests/test_operator_read_paths.py'):
             self.assertIn(name, self.builder.SOURCE_FILES)
+
+    def test_ci_runs_all_frontend_regressions_from_the_source_snapshot(self):
+        workflow = (ROOT / 'tools/ci-template.yml').read_text(encoding='utf-8')
+        commands = [line.strip()[5:] for line in workflow.splitlines()
+                    if line.strip().startswith('run: node --test ')]
+        self.assertEqual(len(commands), 1)
+        selected = {p.relative_to(ROOT).as_posix() for pattern in shlex.split(commands[0])[2:]
+                    for p in ROOT.glob(pattern)}
+        available = {p.relative_to(ROOT).as_posix() for p in (ROOT / 'tests').glob('test_*.js')}
+        self.assertEqual(selected, available)
+        self.assertTrue(selected.issubset(self.builder.SOURCE_FILES))
 
     def test_release_archive_matches_the_updaters_managed_files(self):
         spec = importlib.util.spec_from_file_location('release_update_service', ROOT / 'update_service.py')
@@ -100,7 +113,7 @@ class ReleasePackageTest(unittest.TestCase):
                 self.assertEqual(set(names), {'free_waf/' + name for name in self.builder.PLUGIN_FILES})
                 self.assertTrue(all('..' not in name.split('/') and not name.startswith('/') for name in names))
                 metadata = json.loads(archive.read('free_waf/info.json'))
-                self.assertEqual(metadata['versions'], '0.1.15')
+                self.assertEqual(metadata['versions'], '0.1.16')
                 self.assertIn('install.sh', ' '.join(names))
             self.assertTrue((output / 'SHA256SUMS').is_file())
 

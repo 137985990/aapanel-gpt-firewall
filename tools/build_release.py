@@ -7,7 +7,7 @@ import re
 import zipfile
 
 
-VERSION = '0.1.15'
+VERSION = '0.1.16'
 PLUGIN_FILES = (
     'info.json', 'install.sh', 'free_waf_main.py', 'index.html',
     'init.lua', 'ban_store.py', 'report_store.py', 'website_statistics.py', 'update_service.py',
@@ -51,7 +51,8 @@ SOURCE_FILES = PLUGIN_FILES + (
     'tests/test_backend_v012.py', 'tests/test_runtime_identity_v012.py',
     'tests/test_device_profiles_v012.py', 'tests/test_console_v012.js',
     'tests/test_ban_management_backend.py', 'tests/test_ban_management_runtime.py',
-    'tests/test_ban_management_ui.js',
+    'tests/test_ban_management_ui.js', 'tests/test_ip_evidence_workflow.js',
+    'tests/test_operator_read_paths.py',
 )
 SECRET_PATTERNS = (
     r'(?m)^[ \t>]*-----BEGIN (?:OPENSSH |RSA |EC )?PRIVATE KEY-----',
@@ -100,6 +101,11 @@ def validate_public_text(text, label, private_terms=(), public_document=False):
             raise ValueError('检测到私有环境信息，已停止发布校验：' + label)
 
 
+def inside_root(path, root):
+    resolved = path.resolve()
+    return resolved == root or root in resolved.parents
+
+
 def build(root, output, release_notes=None, private_terms=()):
     root, output = Path(root).resolve(), Path(output).resolve()
     if output.exists():
@@ -114,7 +120,7 @@ def build(root, output, release_notes=None, private_terms=()):
     payloads = {}
     for name in SOURCE_FILES:
         path = root / name
-        if path.is_symlink() or not path.resolve().is_relative_to(root):
+        if path.is_symlink() or not inside_root(path, root):
             raise ValueError('不允许发布符号链接或工作区外的文件：' + name)
         data = path.read_bytes()
         if name.startswith('docs/images/') and name.endswith('.png'):
@@ -158,7 +164,7 @@ def main():
         parser.error('校验更新说明时必须提供仓库外的私有敏感词清单。')
     try:
         args.root = (args.root if args.root is not None else Path(__file__).resolve().parents[1]).resolve()
-        if args.private_terms and args.private_terms.resolve().is_relative_to(args.root):
+        if args.private_terms and inside_root(args.private_terms, args.root):
             raise ValueError('私有敏感词清单必须保存在仓库外，不加入源码或发布包。')
         terms = load_private_terms(args.private_terms) if args.private_terms else []
         notes = None

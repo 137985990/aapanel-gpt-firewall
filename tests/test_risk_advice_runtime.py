@@ -252,7 +252,7 @@ class ManualSiteBanLuaTest(unittest.TestCase):
         ''')
         for name in ('is_runtime_ban_ipv4', 'is_runtime_ban_ip', 'endpoint_normalize_ip',
                      'encode_json_array', 'manual_site_ban_normalize_ip', 'manual_site_ban_valid_record',
-                     'manual_site_ban_decode', 'manual_site_ban_load',
+                     'ban_snapshot_wire_shape', 'manual_site_ban_decode', 'manual_site_ban_load',
                      'manual_site_ban_guard', 'get_manual_site_bans', 'manual_site_ban_response'):
             found = re.search(r'(?m)^function ' + name + r'\(.*?\nend', self.source, re.S)
             self.assertIsNotNone(found, 'missing runtime manual-site-ban function: ' + name)
@@ -552,8 +552,19 @@ class _IsolatedManualBanNginx:
         (self.runtime / 'rule/scan_black.json').write_text(json.dumps(dict(cookie=[], header=[], args=[])))
         (self.runtime / 'rule/cn.json').write_text('[]')
         (self.runtime / 'rule/ip_white.json').write_text('[]')
-        self.auto = self.runtime / 'repeat_bans.json'
+        self.auto = self.runtime / '.repeat-bans/repeat_bans.json'
+        self.auto.parent.mkdir(mode=0o700)
         self.auto.write_text('{"version":1,"revision":"' + 'e' * 32 + '","bans":[]}')
+        self.auto.chmod(0o600)
+        self.auto_lock = self.auto.parent / '.repeat-bans.lock'
+        self.auto_lock.touch(mode=0o600)
+        import grp
+        import pwd
+        account = pwd.getpwnam('nobody')
+        worker = 'user %s %s;\n' % (account.pw_name, grp.getgrgid(account.pw_gid).gr_name)
+        for item in (self.auto.parent, self.auto, self.auto_lock):
+            os.chown(str(item), account.pw_uid, account.pw_gid)
+        self.lock_identity = (self.auto_lock.stat().st_dev, self.auto_lock.stat().st_ino)
         self.auto_before = self.auto.read_bytes()
         self.static = self.root / 'static'
         self.static.mkdir(mode=0o755)
@@ -580,7 +591,7 @@ class _IsolatedManualBanNginx:
             '127.0.0.1:39091', '127.0.0.1:' + str(self.port))
         self.conf = self.root / 'nginx.conf'
         extra = 'listen [::1]:' + str(self.port) + ';' if self.ipv6 else ''
-        self.conf.write_text('pid ' + str(self.root / 'nginx.pid') + ';\nerror_log ' + str(self.root / 'error.log') + ' notice;\n'
+        self.conf.write_text(worker + 'pid ' + str(self.root / 'nginx.pid') + ';\nerror_log ' + str(self.root / 'error.log') + ' notice;\n'
             'worker_processes 2; events { worker_connections 32; } http {\n'
             'keepalive_timeout 0; keepalive_requests 1;\n' + managed +
             'server { listen 127.0.0.1:' + str(self.port) + '; ' + extra + ' server_name alias.example; access_log off;\n'
@@ -735,6 +746,7 @@ class ManualSiteBanNginxTest(unittest.TestCase):
         self.assertEqual(lab.auto.read_bytes(), lab.auto_before)
         self.assertEqual((lab.runtime / 'manual_site_bans.json').read_bytes(), before)
         self.assertFalse((lab.runtime / 'drop_ip.log').exists())
+        self.assertEqual((lab.auto_lock.stat().st_dev, lab.auto_lock.stat().st_ino), lab.lock_identity)
         self.assertFalse((lab.runtime / '.repeat-bans.lock').exists())
         lab.stop()
         lab.start()
@@ -749,6 +761,7 @@ class ManualSiteBanNginxTest(unittest.TestCase):
         self.assertEqual(lab.request()[0], 200)
         self.assertEqual(lab.request(host='other.example')[0], 200)
         self.assertEqual(lab.auto.read_bytes(), lab.auto_before)
+        self.assertEqual((lab.auto_lock.stat().st_dev, lab.auto_lock.stat().st_ino), lab.lock_identity)
 
     def test_expiry_requires_no_file_write_or_reload(self):
         lab = self.fixture()

@@ -3,6 +3,14 @@ local source = assert(rawget(_G, 'WAF_RUNTIME_SOURCE'), 'inject the local init.l
 local json = require 'cjson'
 local now = 1000
 local root = '/www/server/free_waf/'
+local blacklist = root .. 'rule/ip_black.json'
+local repeat_dir = root .. '.repeat-bans/'
+local repeat_snapshot = repeat_dir .. 'repeat_bans.json'
+local repeat_lock = repeat_dir .. '.repeat-bans.lock'
+local lock_for = {[blacklist]=blacklist .. '.lock', [repeat_snapshot]=repeat_lock}
+local manual_snapshot = root .. 'manual_site_bans.json'
+-- Single-worker model: fixed directories (0755/0700), regular files and atomic replacement, not a host filesystem.
+local directories = {['/']=493, ['/www/']=493, ['/www/server/']=493, [root]=493, [repeat_dir]=448}
 
 local function exact_rule(last)
     return {{192, 0, 2, last}, {192, 0, 2, last}, now + 60}
@@ -46,7 +54,7 @@ end
 local function fixture(rules, extra_scopes, options)
     options = options or {}
     local f = {files = {}, shared = {}, generic = {}, writes = 0, query = {}, post_args = {}, headers = {},
-        lock_files = {}, descriptors = {}, locked = {}, metadata = {}, next_fd = 10, next_inode = 1}
+        lock_files = {}, descriptors = {}, locked = {}, metadata = {}, next_fd = 10, next_inode = 1, logs = {}, errno = 0}
     local config = {
         open = false, log = false, reqfile_path = 'fixture-html',
         cc = {cycle = 60, endtime = 60, limit = 2, status = 403},
@@ -72,7 +80,9 @@ local function fixture(rules, extra_scopes, options)
     end
     f.files[root .. 'site.json'] = json.encode(options.sites or sites)
     f.files[root .. '/rule/cn.json'] = '[]'
-    f.files[root .. 'rule/ip_black.json'] = rules and json.encode(rules) or '[]'
+    f.files[blacklist] = rules and json.encode(rules) or '[]'
+    -- Installed state (install.sh: prepare_repeat_storage), not a missing-file fallback.
+    f.files[repeat_snapshot] = '{"version":1,"revision":"' .. string.rep('0',32) .. '","bans":[]}'
     for _, name in ipairs({'post', 'user_agent_white'}) do
         f.files[root .. 'rule/' .. name .. '.json'] = json.encode({
             {0, 'inactive'}, {1, 'needle'}, {1, 'other'},
@@ -84,6 +94,7 @@ local function fixture(rules, extra_scopes, options)
     local exit_marker = {}
     local ngx = {
         var = {remote_addr = '127.0.0.1', server_name = 'fixture'},
+        WARN = 4, log = function(_, message) f.logs[#f.logs + 1] = message end,
         header = {},
         shared = {free_waf = dictionary(f.shared), free_waf_drop_ip = dictionary(f.generic),
             free_waf_drop_sum = dictionary({})},
@@ -106,85 +117,148 @@ local function fixture(rules, extra_scopes, options)
             get_body_data = function() return nil end,
         },
     }
-    local lock_path = root .. 'rule/ip_black.json.lock'
-    local function assert_locked()
-        assert(f.locked[lock_path], 'blacklist IO must hold the transaction lock')
+    local function assert_locked(target)
+        assert(f.locked[lock_for[target]], 'IO must hold the transaction lock for ' .. target)
+    end
+    local function assert_temporary(path)
+        local target, digest = path:match('^(.*)%.([0-9a-f]+)%.tmp$')
+        assert(lock_for[target] and #digest == 32, 'unexpected temporary path: ' .. path)
+        assert_locked(target)
+        return target
     end
     local function metadata(path)
         if not f.metadata[path] then
-            f.metadata[path] = {dev=1,ino=f.next_inode,nlink=1,mode=32768+384,uid=1000,gid=1000}
+            local directory = directories[path]
+            local uid = ((directory and path ~= repeat_dir) or path == manual_snapshot) and 0 or 1000
+            local mode = directory and 16384 + directory or 32768 + (path == manual_snapshot and 420 or 384)
+            f.metadata[path] = {dev=1,ino=f.next_inode,nlink=1,mode=mode,uid=uid,gid=uid}
             f.next_inode = f.next_inode + 1
         end
         return f.metadata[path]
     end
-    local ffi = {os = 'Linux', arch = 'x64', C = {}, cdef = function() end,
-        errno = function() return f.errno or 2 end,
-        new = function(kind, value) if kind=='struct gpt_fw_stat[1]' then return {[0]={}} end; return value end}
-    function ffi.C.open(path, flags, mode)
-        if flags == 655426 then
-            assert(path == lock_path and mode == 384, 'unexpected lock protocol')
-            f.lock_files[path] = f.lock_files[path] or {}
-        elseif flags == 657408 then
-            if not f.lock_files[path] and f.files[path] == nil then f.errno=2; return -1 end
-        else
-            assert(flags == 655553 and mode == 384 and path:match('%.tmp$'), 'unexpected temporary protocol')
-            assert_locked()
-            f.writes = f.writes + 1
-            if f.fail_write then return -1 end
-            if f.files[path] ~= nil then f.errno=17; return -1 end
-            f.files[path] = ''
-        end
+    for _, path in pairs(lock_for) do
+        f.files[path], f.lock_files[path] = '', metadata(path)
+    end
+    local function open_fd(path, flags)
         local fd = f.next_fd
         f.next_fd = fd + 1
-        metadata(path)
-        f.descriptors[fd] = path
+        -- Readers keep the opened version across an atomic rename, not the new named inode.
+        f.descriptors[fd] = {path=path,flags=flags,stat=metadata(path),body=f.files[path],offset=0}
         return fd
     end
+    local function fail_errno(errno) f.errno = errno; return -1 end
+    -- Only two buffer shapes are used: a reusable chunk, or a bounded manual-store buffer plus offset.
+    local buffer_mt = {__add=function(base, offset) return {base=base,offset=offset} end}
+    local ffi = {os='Linux', arch='x64', C={}, cdef=function() end,
+        errno=function() return f.errno end}
+    function ffi.new(kind, value)
+        if kind == 'struct gpt_fw_stat[1]' or kind == 'struct gpt_fw_manual_stat[1]' then return {[0]={}} end
+        if kind == 'unsigned int' then return value end
+        if kind == 'char[8192]' then value = 8192
+        else assert(kind == 'char[?]' and value == 1048577, 'unexpected buffer: ' .. kind) end
+        return setmetatable({bytes='',capacity=value},buffer_mt)
+    end
+    function ffi.string(buffer, size)
+        assert(size >= 0 and size <= #buffer.bytes, 'read past initialized buffer')
+        return buffer.bytes:sub(1,size)
+    end
+    function ffi.C.open(path, flags, mode)
+        if flags == 655426 then
+            assert(path == lock_for[blacklist] and mode == 384, 'unexpected create-lock protocol')
+            if f.files[path] == nil then
+                f.files[path], f.metadata[path] = '', nil
+                f.lock_files[path] = metadata(path)
+            end
+        elseif flags == 657410 then
+            assert(path == repeat_lock and mode == 384, 'unexpected fixed-lock protocol')
+            if f.files[path] == nil then return fail_errno(2) end
+        elseif flags == 657408 then
+            if f.files[path] == nil then return fail_errno(2) end
+        else
+            assert(flags == 655553 and mode == 384, 'unexpected temporary protocol')
+            assert_temporary(path)
+            f.writes = f.writes + 1
+            if f.fail_write then return fail_errno(13) end
+            if f.files[path] ~= nil then return fail_errno(17) end
+            f.files[path] = ''
+        end
+        return open_fd(path,flags)
+    end
     function ffi.C.gpt_fw_fstat(fd, buffer)
-        for key,value in pairs(metadata(assert(f.descriptors[fd]))) do buffer[0][key]=value end
+        for key,value in pairs(assert(f.descriptors[fd]).stat) do buffer[0][key]=value end
         return 0
     end
-    function ffi.C.gpt_fw_fchmod(fd, mode) metadata(assert(f.descriptors[fd])).mode=32768+mode; return 0 end
+    function ffi.C.gpt_fw_fchmod(fd, mode) assert(f.descriptors[fd]).stat.mode=32768+mode; return 0 end
     function ffi.C.gpt_fw_fchown(fd, uid, gid)
-        local row=metadata(assert(f.descriptors[fd])); row.uid,row.gid=uid,gid; return 0
+        local row=assert(f.descriptors[fd]).stat; row.uid,row.gid=uid,gid; return 0
+    end
+    function ffi.C.gpt_fw_read(fd, view, count)
+        local d = assert(f.descriptors[fd])
+        assert(d.flags == 657408, 'read requires a read-only descriptor')
+        local buffer, offset = view.base or view, view.offset or 0
+        assert(offset >= 0 and offset <= #buffer.bytes and count >= 0 and offset + count <= buffer.capacity)
+        local chunk = d.body:sub(d.offset+1,d.offset+count)
+        buffer.bytes = buffer.bytes:sub(1,offset) .. chunk .. buffer.bytes:sub(offset+#chunk+1)
+        d.offset = d.offset + #chunk
+        return #chunk
     end
     local function stage_result(stage)
         if f.fail_stage ~= stage then return 0 end
-        if f.fail_result == false then return -1 end
+        if f.fail_result == false then return fail_errno(5) end
         error('fixture ' .. stage .. ' failure')
     end
     function ffi.C.gpt_fw_write(fd, body, size)
-        local path=assert(f.descriptors[fd])
-        f.files[path]=f.fail_stage=='write' and body:sub(1,1) or body
+        local d=assert(f.descriptors[fd])
+        assert(d.flags == 655553, 'write requires an exclusive temporary')
+        assert(size >= 0 and size <= #body, 'write exceeds supplied bytes')
+        f.files[d.path]=f.files[d.path] .. body:sub(1,f.fail_stage=='write' and 1 or size)
         return stage_result('write') == 0 and size or -1
     end
-    function ffi.C.gpt_fw_fsync(fd) return stage_result('flush') end
+    function ffi.C.gpt_fw_fsync(fd)
+        assert(assert(f.descriptors[fd]).flags == 655553)
+        return stage_result('flush')
+    end
     function ffi.C.flock(fd, operation)
         assert(operation == 6, 'request locks must be nonblocking')
-        local path = assert(f.descriptors[fd])
-        if f.lock_busy or f.locked[path] then return -1 end
+        local d = assert(f.descriptors[fd])
+        assert(d.flags == 655426 or d.flags == 657410, 'flock requires a lock descriptor')
+        local path = d.path
+        if (path == lock_for[blacklist] and f.lock_busy) or f.locked[path] then return fail_errno(11) end
         f.locked[path] = fd
         return 0
     end
     function ffi.C.close(fd)
-        local path = assert(f.descriptors[fd])
-        if f.locked[path] == fd then f.locked[path] = nil end
+        local d = assert(f.descriptors[fd])
+        if f.locked[d.path] == fd then f.locked[d.path] = nil end
         f.descriptors[fd] = nil
-        if path:match('%.tmp$') then
+        if d.flags == 655553 then
             f.close_attempts = (f.close_attempts or 0) + 1
             return stage_result('close')
         end
         return 0
     end
-    local function assert_temporary(path)
-        local prefix = root .. 'rule/ip_black.json.'
-        assert(path:sub(1, #prefix) == prefix and path:sub(-4) == '.tmp', 'unexpected temporary path: ' .. path)
+    -- Startup also reads the optional manual store via pinned directories. ENOENT belongs to the leaf.
+    function ffi.C.gpt_fw_manual_open(path, flags)
+        assert(path == '/' and flags == 720896)
+        return open_fd(path,flags)
     end
+    function ffi.C.gpt_fw_manual_openat(fd, part, flags)
+        local parent = assert(f.descriptors[fd])
+        assert(parent.flags == 720896 and not part:find('/',1,true))
+        local path = parent.path .. part
+        if flags == 720896 then
+            assert(directories[path .. '/'], 'unexpected manual store directory: ' .. path)
+            return open_fd(path .. '/',flags)
+        end
+        assert(flags == 657408 and path == manual_snapshot)
+        return ffi.C.open(path,flags)
+    end
+    ffi.C.gpt_fw_manual_fstat, ffi.C.gpt_fw_manual_read, ffi.C.gpt_fw_manual_close =
+        ffi.C.gpt_fw_fstat, ffi.C.gpt_fw_read, ffi.C.close
     local env = setmetatable({
         ngx = ngx, os = {time = function() return now end,
             rename = function(temporary, path)
-                assert_temporary(temporary); assert_locked()
-                assert(path == root .. 'rule/ip_black.json' and f.files[temporary] ~= nil)
+                assert(assert_temporary(temporary) == path and f.files[temporary] ~= nil)
                 if f.fail_rename then return nil, 'fixture rename failure' end
                 f.files[path], f.files[temporary] = f.files[temporary], nil
                 f.metadata[path], f.metadata[temporary] = f.metadata[temporary], nil
@@ -192,7 +266,7 @@ local function fixture(rules, extra_scopes, options)
                 return true
             end,
             remove = function(path)
-                assert_temporary(path); assert_locked()
+                assert_temporary(path)
                 f.files[path] = nil
                 f.metadata[path] = nil
                 return true
@@ -203,15 +277,16 @@ local function fixture(rules, extra_scopes, options)
             return ffi
         end,
         io = {open = function(path, mode)
+            assert(path:sub(1,#repeat_dir) ~= repeat_dir and path ~= manual_snapshot, 'snapshot IO must use descriptors')
             if mode == 'r' or mode == 'rb' then
-                if f.loaded and path == root .. 'rule/ip_black.json' then assert_locked() end
+                if f.loaded and path == blacklist then assert_locked(blacklist) end
                 if f.files[path] == nil then return nil, 'missing', 2 end
                 local body = f.files[path]
                 return {read = function() return body end, close = function() return true end}
             end
             if mode == 'ab' and path == root .. 'drop_ip.log' then return nil end
             assert(mode == 'wb', 'unexpected write mode: ' .. tostring(mode))
-            assert_temporary(path); assert_locked()
+            assert(assert_temporary(path) == blacklist)
             f.writes = f.writes + 1
             if f.fail_write then return nil end
             f.files[path] = ''
@@ -261,6 +336,57 @@ local function fixture(rules, extra_scopes, options)
 end
 
 local tests = {}
+
+function tests.installed_repeat_store_reads_and_publishes_under_its_fixed_lock()
+    local f = fixture({exact_rule(12)})
+    local env = f.env
+    local empty, err = env.repeat_ban_snapshot(true)
+    assert(empty, 'installed repeat snapshot: ' .. tostring(err))
+    assert(empty.version == 1 and empty.revision == string.rep('0',32) and #empty.bans == 0)
+    assert(f.files[repeat_snapshot]:find('"bans":[]',1,true), 'installed bans must be a JSON array')
+    assert(env.get_manual_site_bans().valid and f.files[manual_snapshot] == nil and #f.logs == 0,
+        'an absent optional manual store must not be created or reported as unreadable')
+    local owner = assert(env.repeat_ban_lock())
+    local inode = assert(env.runtime_file_stat(owner,owner.fd)).ino
+    assert(not env.repeat_ban_lock(), 'a second open must contend on the installed lock')
+    env.repeat_ban_unlock(owner)
+
+    local row = {site='fixture',ip='192.0.2.10',started_at=now-10,expires_at=now+50,
+        duration=60,trigger_count=2,window_seconds=60,threshold=2,reason='cc',path='/'}
+    local revision = string.rep('1',32)
+    f.files[repeat_snapshot] = string.rep(' ',8192) .. json.encode({version=1,revision=revision,bans={row}})
+    local loaded = assert(env.repeat_ban_snapshot(true))
+    assert(loaded.revision == revision and #loaded.bans == 1 and loaded.bans[1].ip == row.ip)
+    f.generic[row.ip] = 7
+    assert(f:request('/clean_btwaf_drop_ip').status == true)
+    local saved = assert(env.repeat_ban_snapshot(true))
+    assert(saved.revision ~= revision and #saved.bans == 0 and f.generic[row.ip] == nil)
+    assert(f.files[repeat_snapshot]:find('"bans":[]',1,true), 'published bans must remain a JSON array')
+    assert(f.files[blacklist] == '[]' and f.writes == 2 and f.renames == 2)
+    owner = assert(env.repeat_ban_lock())
+    assert(assert(env.runtime_file_stat(owner,owner.fd)).ino == inode, 'snapshot publication replaced its lock')
+    env.repeat_ban_unlock(owner)
+    assert(next(f.descriptors) == nil and next(f.locked) == nil)
+end
+
+function tests.unavailable_repeat_store_preserves_the_ban_and_does_not_reinitialize()
+    local ip = '192.0.2.10'
+    for _, case in ipairs({{reason='snapshot_missing'}, {body='{',reason='invalid_snapshot'}}) do
+        local f = fixture()
+        f.files[repeat_snapshot], f.generic[ip] = case.body, 7
+        assert(f:request('/remove_btwaf_drop_ip',{ip=ip}).status == false)
+        assert(f.generic[ip] == 7 and f.files[repeat_snapshot] == case.body and f.writes == 0)
+        local warning = f.logs[#f.logs]
+        assert(warning and warning:find(case.reason,1,true), 'missing storage diagnostic: ' .. case.reason)
+    end
+    local policy = {enabled=true,window_seconds=60,tiers={{threshold=2,ban_seconds=60}}}
+    local f = fixture(nil,nil,{sites={fixture={repeat_ban_policy=policy}}})
+    f.files[repeat_lock], f.generic[ip] = nil, 7
+    assert(f:request('/remove_btwaf_drop_ip',{ip=ip}).status == false)
+    assert(f.generic[ip] == 7 and f.files[repeat_lock] == nil and f.writes == 0)
+    local warning = f.logs[#f.logs]
+    assert(warning and warning:find('lock_failed',1,true), 'missing fixed lock was not reported')
+end
 
 function tests.scoped_cc_enforcement_and_unban_use_the_full_loaded_runtime()
     local f=fixture(nil,nil,{config={cc={open=true,cycle=10,endtime=60,limit=1,status=403}}})

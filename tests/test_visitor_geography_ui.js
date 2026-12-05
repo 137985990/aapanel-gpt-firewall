@@ -455,7 +455,9 @@ test('blocked-IP table inserts escaped location immediately after IP with five-c
   assert.match(h.$('#overview_blocked_ip_table').html(), /colspan="5"/);
 });
 
-test('initial blocked-IP error replaces loading with an honest five-column retry message', () => {
+test('a historical failure and failed live probe leave an honest five-column retry message', () => {
   const h = harness(); h.of('get_overview_report')[0].reject();
+  assert.match(h.$('#overview_report_status').text(), /失败|超时/);
+  h.tick(0); h.of('get_active_bans').at(-1).reject();
   assert.match(h.$('#overview_blocked_ip_table').html(), /colspan="5"[\s\S]*(?:失败|不可用)/);
 });

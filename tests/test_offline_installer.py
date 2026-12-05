@@ -31,9 +31,12 @@ RULE_FIXTURES = {
 }
 NEW_LUA = (
     'local cpath = "/www/server/free_waf/"\n'
+    "local state = cpath .. '.repeat-bans/repeat_bans.json'\n"
+    "local lock = cpath .. '.repeat-bans/.repeat-bans.lock'\n"
     'function run_btwaf() end\n-- packaged runtime\n'
 )
-OLD_LUA = NEW_LUA.replace("packaged runtime", "existing runtime")
+OLD_LUA = ('local cpath = "/www/server/free_waf/"\n'
+           'function run_btwaf() end\n-- existing runtime\n')
 WAF_INCLUDE = '''lua_package_path "/www/server/free_waf/?.lua;;";
 lua_shared_dict free_waf 20m;
 lua_shared_dict free_waf_drop_ip 10m;
@@ -43,9 +46,51 @@ access_by_lua_file /www/server/free_waf/waf.lua;
 log_by_lua_block { if ban_404_accumulate then ban_404_accumulate() end }
 '''
 DOMESTIC_LUA_SHA256 = 'ad3c6b78342859fd9f5fa93a50d4cda2176a16ae832580ffe9c3819a47d4e873'
+REPEAT_JSON = '.repeat-bans/repeat_bans.json'
+REPEAT_LOCK = '.repeat-bans/.repeat-bans.lock'
+
+
+def repeat_snapshot(revision='a'):
+    # Include an expired row: installation must not filter or reserialize history.
+    row = dict(site='fixture.invalid', ip='192.0.2.18', started_at=1000, expires_at=1060,
+               duration=60, trigger_count=3, window_seconds=180, threshold=2, reason='cc', path='/fixture')
+    return (json.dumps(dict(bans=[row], revision=revision * 32, version=1), indent=2) + '\r\n').encode()
 
 
 class PublishedSourceFingerprintTest(unittest.TestCase):
+    def test_migration_and_panel_agree_on_repeat_snapshot_schema(self):
+        import ipaddress
+        import re
+        from ban_store import BanEscalationStore
+        source = (PLUGIN_SOURCE / 'install.sh').read_text(encoding='utf-8')
+        helper = ast.parse(source.split("<<'PY'\n", 1)[1].split('\nPY\n', 1)[0])
+        validator = next(fn for fn in helper.body if getattr(fn, 'name', '') == 'check_repeat_bytes')
+        module = ast.parse('')
+        module.body = [validator]
+        def stop(message):
+            raise ValueError(message)
+        context = dict(json=json, re=re, ipaddress=ipaddress, repeat_stop=stop)
+        exec(compile(module, '<installer-validator>', 'exec'), context)
+        base = json.loads(repeat_snapshot())
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'snapshot'
+            for edit, valid in (({}, True), ({'reason': 'scan_abuse'}, True),
+                                ({'ip': '2001:db8::1'}, True), ({'site': 'a..b'}, False),
+                                ({'duration': 60.0}, False), ({'ip': '2001:0db8::1'}, False),
+                                ({'trigger_count': 1}, False), ({'path': '/bad?query'}, False)):
+                with self.subTest(edit=edit):
+                    body = json.dumps(dict(base, bans=[dict(base['bans'][0], **edit)])).encode()
+                    path.write_bytes(body)
+                    path.chmod(0o600)
+                    if valid:
+                        context['check_repeat_bytes'](body)
+                        self.assertEqual(BanEscalationStore(path).read_snapshot(), json.loads(body))
+                    else:
+                        with self.assertRaises(ValueError):
+                            context['check_repeat_bytes'](body)
+                        with self.assertRaises(ValueError):
+                            BanEscalationStore(path).read_snapshot()
+
     def test_published_v019_runtime_is_an_explicitly_verified_source(self):
         source = (PLUGIN_SOURCE / 'install.sh').read_text(encoding='utf-8')
         helper = source.split("<<'PY'\n", 1)[1].split('\nPY\n', 1)[0]
@@ -61,6 +106,13 @@ class PublishedSourceFingerprintTest(unittest.TestCase):
         self.assertIn('fa409a492eb91ae7a214dca95e39fe8ee06e9e30a290bf057fce95d7b44df806', fingerprints)
         # Exact init.lua digest verified against the v0.1.11 published ZIP and source.
         self.assertIn('acecd6c0bca489dd98fb70efd4b8eeedb8752880cd522fb120f0a96c73460909', fingerprints)
+        for version, digest in (
+                ('0.1.12', '358d3b943d9a1e434ae3cd853ec01f47f5f7f996605b19be15be9ce67fb4b463'),
+                ('0.1.13', '16305a27aae3f912e2c31a4828c3a3fb075ccc9115aea51232e62774f647dada'),
+                ('0.1.14', 'bf0c2913ada5bfbd791e8e8921c6955ba7d43378ea851d2e953e66522e779271'),
+                ('0.1.15', '18b2fa4fb466c55ad28d36cef0f23fe1619affea69845c58bdfaccfe6c349920')):
+            with self.subTest(version=version):
+                self.assertIn(digest, fingerprints)
 
 
 MOCK_NGINX = r'''#!/bin/bash
@@ -116,10 +168,11 @@ class OfflineInstallerTest(unittest.TestCase):
         )
         self.write(self.plugin / "install.sh", source.replace(community_marker, community_marker + fixture_hashes, 1))
         self.write(self.plugin / "init.lua", NEW_LUA)
-        for name in ("free_waf_main.py", "ban_store.py", "report_store.py", "website_statistics.py", "update_service.py"):
+        for name in ("free_waf_main.py", "report_store.py", "website_statistics.py", "update_service.py"):
             self.write(self.plugin / name, "# imported backend; prior version unavailable\n")
+        shutil.copyfile(str(PLUGIN_SOURCE / 'ban_store.py'), str(self.plugin / 'ban_store.py'))
         self.write(self.plugin / "index.html", "<html>already imported UI</html>\n")
-        self.write_json(self.plugin / "info.json", {"name": "free_waf", "versions": "0.1.15"})
+        self.write_json(self.plugin / "info.json", {"name": "free_waf", "versions": "0.1.16"})
         self.write_json(self.plugin / "rule.json", ["scanner_signature"])
         self.write(self.runtime / "init.lua", OLD_LUA)
         self.write(self.runtime / "waf.lua", "run_btwaf()\n")
@@ -203,7 +256,8 @@ class OfflineInstallerTest(unittest.TestCase):
         paths += [self.include, self.conf, self.root / "www/wwwlogs/free_waf_log/history.log"]
         return {str(p.relative_to(self.root)): (p.read_bytes(), p.stat().st_mtime_ns, stat.S_IMODE(p.stat().st_mode))
                 for p in paths if p.is_file() and ".gpt-firewall-" not in str(p)
-                and '.statistics' not in p.parts and p.name not in ('ip_black.json.lock', '.endpoint-policy.lock')}
+                and '.statistics' not in p.parts and p.name not in ('ip_black.json.lock', '.endpoint-policy.lock')
+                and p not in (self.runtime / REPEAT_JSON, self.runtime / REPEAT_LOCK)}
 
     def assert_failed_without_runtime_change(self, result, before):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -223,7 +277,7 @@ class OfflineInstallerTest(unittest.TestCase):
         self.assertEqual((self.plugin / "free_waf_main.py").read_bytes(), backend)
         status = self.status()
         self.assertEqual(status["status"], "success")
-        self.assertEqual(status["version"], "0.1.15")
+        self.assertEqual(status["version"], "0.1.16")
         self.assertEqual(status["plugin_name"], "free_waf")
         self.assertTrue(status["waf_active"])
         self.assertTrue(status["runtime_changed"])
@@ -234,6 +288,165 @@ class OfflineInstallerTest(unittest.TestCase):
         self.assertEqual(backups[0].read_text(encoding="utf-8"), OLD_LUA)
         self.assertEqual(len([c for c in self.calls() if "-s reload" in c]), 1)
         self.assertGreaterEqual(len([c for c in self.calls() if c.startswith("-t ")]), 2)
+
+    def test_repeat_empty_seed_ignores_logs_and_does_not_create_legacy_files(self):
+        self.write(self.runtime / 'drop_ip.log', repeat_snapshot().decode())
+        mode = self.runtime.stat().st_mode
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        target = self.runtime / REPEAT_JSON
+        self.assertTrue(target.is_file(), 'the repeat snapshot was not published')
+        self.assertEqual(json.loads(target.read_bytes()), dict(version=1, revision='0' * 32, bans=[]))
+        self.assertEqual((self.runtime / REPEAT_LOCK).read_bytes(), b'')
+        self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ['.repeat-bans.lock', 'repeat_bans.json'])
+        self.assertFalse((self.runtime / 'repeat_bans.json').exists())
+        self.assertFalse((self.runtime / '.repeat-bans.lock').exists())
+        self.assertEqual(self.runtime.stat().st_mode, mode)
+        if os.name == 'posix':
+            self.assertEqual(stat.S_IMODE(target.parent.stat().st_mode), 0o700)
+            for path in (target, self.runtime / REPEAT_LOCK):
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+
+    def test_repeat_migration_backs_up_exact_bytes_and_reinstall_uses_only_new_store(self):
+        self.set_active(False)
+        legacy, target = self.runtime / 'repeat_bans.json', self.runtime / REPEAT_JSON
+        first, latest = repeat_snapshot(), repeat_snapshot('b')
+        legacy.write_bytes(first)
+        old_lock = self.runtime / '.repeat-bans.lock'
+        old_lock.touch()
+        legacy_ids = [p.stat().st_ino for p in (legacy, old_lock)]
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(target.is_file(), 'legacy bytes were not published')
+        self.assertEqual(target.read_bytes(), first)
+        self.assertEqual((Path(self.status()['runtime_backup']) / 'repeat_bans.json').read_bytes(), first)
+        self.assertEqual(legacy.read_bytes(), first)
+        self.assertEqual([p.stat().st_ino for p in (legacy, old_lock)], legacy_ids)
+        target.write_bytes(latest)
+        ids = [p.stat().st_ino for p in (target, self.runtime / REPEAT_LOCK)]
+        legacy.write_bytes(b'invalid stale legacy; never consult on reinstall')
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(self.status()['runtime_changed'])
+        self.assertEqual(target.read_bytes(), latest)
+        self.assertEqual([p.stat().st_ino for p in (target, self.runtime / REPEAT_LOCK)], ids)
+        backup = Path(self.status()['runtime_backup']) / 'repeat_bans.json'
+        self.assertEqual(backup.read_bytes(), latest)
+        if os.name == 'posix':
+            self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+
+    def test_repeat_invalid_legacy_never_publishes_partial_directory(self):
+        self.set_active(False)
+        legacy = self.runtime / 'repeat_bans.json'
+        valid = repeat_snapshot()
+        row = json.loads(valid)['bans'][0]
+        duplicate = json.loads(valid)
+        duplicate['bans'].append(row)
+        invalid = (b'', valid.replace(b'"duration": 60', b'"duration": 61'),
+                   valid.replace(b'"version": 1', b'"version": 1, "version": 1'),
+                   valid.replace(b'"threshold": 2', b'"threshold": true'), json.dumps(duplicate).encode(),
+                   valid + b' ' * (1024 * 1024))
+        for body in invalid:
+            with self.subTest(length=len(body)):
+                legacy.write_bytes(body)
+                result = self.run_installer()
+                self.assertNotEqual(result.returncode, 0, 'invalid legacy snapshot passed')
+                self.assertFalse((self.runtime / '.repeat-bans').exists())
+                self.assertEqual(legacy.read_bytes(), body)
+                self.assertEqual((self.runtime / 'init.lua').read_text(), OLD_LUA)
+                self.assertEqual(self.status().get('diagnostic_resource'), 'repeat_bans.json')
+
+    def test_repeat_installed_missing_or_corrupt_never_uses_legacy_again(self):
+        self.set_active(False)
+        target, lock = self.runtime / REPEAT_JSON, self.runtime / REPEAT_LOCK
+        (self.runtime / 'repeat_bans.json').write_bytes(repeat_snapshot())
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue(target.exists(), 'initial migration did not run')
+        for problem in ('corrupt', 'missing_json', 'missing_lock', 'missing_directory'):
+            with self.subTest(problem=problem):
+                if problem == 'corrupt':
+                    target.write_bytes(b'damaged')
+                elif problem == 'missing_directory':
+                    target.parent.rename(self.runtime / 'retained-by-operator')
+                    # The durable installation marker must survive even a separate Lua rollback.
+                    self.write(self.runtime / 'init.lua', OLD_LUA)
+                else:
+                    (target if problem == 'missing_json' else lock).unlink()
+                result = self.run_installer()
+                self.assertNotEqual(result.returncode, 0, 'reinstallation silently reseeded ' + problem)
+                if problem == 'corrupt':
+                    self.assertEqual(target.read_bytes(), b'damaged')
+                elif problem == 'missing_directory':
+                    self.assertFalse(target.parent.exists())
+                    continue
+                else:
+                    self.assertFalse((target if problem == 'missing_json' else lock).exists())
+                target.write_bytes(repeat_snapshot('b'))
+                target.chmod(0o600)
+                lock.touch()
+                lock.chmod(0o600)
+
+    def test_repeat_active_legacy_writer_requires_maintenance_even_with_idle_or_absent_lock(self):
+        legacy = self.runtime / 'repeat_bans.json'
+        legacy.write_bytes(repeat_snapshot())
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0, 'active legacy runtime cannot switch lock domains')
+        self.assertIn('旧', result.stderr)
+        self.assertFalse((self.runtime / '.repeat-bans').exists())
+        legacy.unlink()
+        self.write_json(self.runtime / 'site.json', {'fixture.invalid': {'repeat_ban_policy': {'enabled': True}}})
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0, 'an enabled old writer may create the very first snapshot')
+        self.assertFalse((self.runtime / '.repeat-bans').exists())
+        self.assertFalse(any('-s reload' in call for call in self.calls()))
+
+    def test_repeat_configured_but_stopped_nginx_can_migrate_without_disabling_include(self):
+        self.write(self.root / 'proc/1/comm', 'init\n')
+        self.write(self.root / 'proc/1/cmdline', 'init\0')
+        (self.runtime / 'repeat_bans.json').write_bytes(repeat_snapshot())
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual((self.runtime / REPEAT_JSON).read_bytes(), repeat_snapshot())
+        self.assertFalse(any('-s reload' in call for call in self.calls()))
+        self.assertIs(self.status()['lua_execution_verified'], False)
+
+    def test_repeat_master_without_workers_is_not_verified_maintenance(self):
+        self.write(self.root / 'proc/1/comm', 'init\n')
+        self.write(self.root / 'proc/1/cmdline', 'init\0')
+        self.write(self.root / 'proc/208/comm', 'nginx\n')
+        self.write(self.root / 'proc/208/cmdline', 'nginx: master process\0')
+        (self.runtime / 'repeat_bans.json').write_bytes(repeat_snapshot())
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.runtime / '.repeat-bans').exists())
+
+    def test_recognised_previous_dedicated_reader_does_not_require_same_package_hash(self):
+        self.set_active(False)
+        self.assertEqual(self.run_installer().returncode, 0)
+        stored = self.runtime / REPEAT_JSON
+        stored.write_bytes(repeat_snapshot('b'))
+        self.write(self.runtime / 'init.lua', NEW_LUA)
+        self.write(self.plugin / 'init.lua', NEW_LUA.replace('packaged runtime', 'next packaged runtime'))
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(stored.read_bytes(), repeat_snapshot('b'))
+
+    def test_interrupted_cutover_resumes_only_an_identical_store_without_replacing_it(self):
+        self.set_active(False)
+        (self.runtime / 'repeat_bans.json').write_bytes(repeat_snapshot())
+        self.write(self.root / 'fail-candidate-test', '1')
+        self.assertNotEqual(self.run_installer().returncode, 0)
+        target, lock = self.runtime / REPEAT_JSON, self.runtime / REPEAT_LOCK
+        identities = [p.stat().st_ino for p in (target, lock)]
+        (self.root / 'fail-candidate-test').unlink()
+        # Directory is already published; simulate interruption before marking it.
+        (self.runtime / '.gpt-firewall-repeat-storage-v1').unlink()
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(target.read_bytes(), repeat_snapshot())
+        self.assertEqual([p.stat().st_ino for p in (target, lock)], identities)
+        self.assertTrue((self.runtime / '.gpt-firewall-repeat-storage-v1').is_file())
 
     def test_missing_runtime_assets_refuse_fresh_install(self):
         for relative in ("init.lua", "waf.lua", "config.json", "site.json", "total.json",
@@ -313,7 +526,7 @@ class OfflineInstallerTest(unittest.TestCase):
                 self.assertFalse(self.calls())
 
     def test_wrong_package_identity_is_rejected(self):
-        self.write_json(self.plugin / "info.json", {"name": "gpt_firewall", "versions": "0.1.15"})
+        self.write_json(self.plugin / "info.json", {"name": "gpt_firewall", "versions": "0.1.16"})
         self.assert_failed_without_runtime_change(self.run_installer(), self.state_snapshot())
 
     def test_wrong_package_version_is_rejected(self):
@@ -515,6 +728,11 @@ class OfflineInstallerTest(unittest.TestCase):
 
     def test_identical_init_prepares_storage_without_rewrite_or_reload(self):
         self.write(self.runtime / "init.lua", NEW_LUA)
+        target = self.runtime / REPEAT_JSON
+        target.parent.mkdir(mode=0o700)
+        target.write_bytes(repeat_snapshot())
+        target.chmod(0o600)
+        (self.runtime / REPEAT_LOCK).touch(mode=0o600)
         before = (self.runtime / "init.lua").stat().st_mtime_ns
         result = self.run_installer()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

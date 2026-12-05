@@ -77,13 +77,7 @@ function manual_site_ban_valid_record(row)
 	return row.reason == 'risk_advice' and type(row.evidence_hash) == 'string' and #row.evidence_hash == 64 and string.match(row.evidence_hash,'^[0-9a-f]+$') ~= nil
 end
 
-function manual_site_ban_decode(body)
-	if type(body) ~= 'string' or #body > 1048576 then return nil,'size_limit' end
-	local ok,value = pcall(json.decode,body)
-	if not ok or type(value) ~= 'table' or value.version ~= 1 or type(value.revision) ~= 'string' or #value.revision ~= 32 or not string.match(value.revision,'^[0-9a-f]+$') or type(value.entries) ~= 'table' or #value.entries > 4096 then return nil,'invalid_snapshot' end
-	local fields = 0
-	for key in pairs(value) do if key ~= 'version' and key ~= 'revision' and key ~= 'entries' then return nil,'invalid_snapshot' end; fields=fields+1 end
-	if fields ~= 3 then return nil,'invalid_snapshot' end
+function ban_snapshot_wire_shape(body,rows_key)
 	-- cjson erases duplicate keys and the distinction between [] and {}. Check the
 	-- bounded, shallow wire shape as well, including escaped duplicate field names.
 	local position = 1
@@ -126,9 +120,10 @@ function manual_site_ban_decode(body)
 			local key=quoted()
 			if type(key) ~= 'string' or seen[key] or not token(':') then return false end
 			seen[key]=true
-			if root and key == 'entries' then
+			if root and key == rows_key then
 				if not array() then return false end
-			elseif not scalar(root and key == 'version' or not root and (key == 'started_at' or key == 'expires_at' or key == 'duration')) then return false end
+			elseif not scalar(root and key == 'version' or not root and (key == 'started_at' or key == 'expires_at' or key == 'duration'
+				or key == 'trigger_count' or key == 'threshold' or key == 'window_seconds')) then return false end
 			if token('}') then return true end
 			if not token(',') then return false end
 		end
@@ -144,9 +139,19 @@ function manual_site_ban_decode(body)
 			if not token(',') then return false end
 		end
 	end
-	if not object(true) then return nil,'invalid_shape' end
+	if not object(true) then return false end
 	skip()
-	if position <= #body then return nil,'invalid_shape' end
+	return position > #body
+end
+
+function manual_site_ban_decode(body)
+	if type(body) ~= 'string' or #body > 1048576 then return nil,'size_limit' end
+	local ok,value = pcall(json.decode,body)
+	if not ok or type(value) ~= 'table' or value.version ~= 1 or type(value.revision) ~= 'string' or #value.revision ~= 32 or not string.match(value.revision,'^[0-9a-f]+$') or type(value.entries) ~= 'table' or #value.entries > 4096 then return nil,'invalid_snapshot' end
+	local fields = 0
+	for key in pairs(value) do if key ~= 'version' and key ~= 'revision' and key ~= 'entries' then return nil,'invalid_snapshot' end; fields=fields+1 end
+	if fields ~= 3 then return nil,'invalid_snapshot' end
+	if not ban_snapshot_wire_shape(body,'entries') then return nil,'invalid_shape' end
 	local seen,count={},0
 	for key,row in pairs(value.entries) do
 		if type(key) ~= 'number' or key < 1 or key > #value.entries or key ~= math.floor(key) or not manual_site_ban_valid_record(row) then return nil,'invalid_record' end
@@ -346,42 +351,44 @@ function repeat_ban_valid_record(row)
 	return true
 end
 
+function repeat_ban_decode_snapshot(body)
+	if type(body) ~= 'string' or #body > 1048576 then return nil,'size_limit' end
+	local ok,value = pcall(json.decode,body)
+	if not ok or type(value) ~= 'table' or value.version ~= 1 or type(value.revision) ~= 'string' or #value.revision ~= 32 or not string.match(value.revision,'^[0-9a-f]+$') or type(value.bans) ~= 'table' or #value.bans > 4096 then return nil,'invalid_snapshot' end
+	local fields = 0
+	for key in pairs(value) do if key ~= 'version' and key ~= 'revision' and key ~= 'bans' then return nil,'invalid_snapshot' end; fields=fields+1 end
+	if fields ~= 3 then return nil,'invalid_snapshot' end
+	if not ban_snapshot_wire_shape(body,'bans') then return nil,'invalid_shape' end
+	local seen,count = {},0
+	for key,row in pairs(value.bans) do
+		if type(key) ~= 'number' or key < 1 or key > #value.bans or key ~= math.floor(key) or not repeat_ban_valid_record(row) then return nil,'invalid_record' end
+		local identity = row.site .. '\0' .. row.ip
+		if seen[identity] then return nil,'duplicate_record' end
+		seen[identity],count = true,count+1
+	end
+	if count ~= #value.bans then return nil,'invalid_snapshot' end
+	return value
+end
+
 function repeat_ban_snapshot(force)
 	local shared,now = ngx.shared.free_waf,ngx.time()
 	local revision = shared:get('repeat:v1:revision')
-	if not force and repeat_ban_cache.snapshot and (revision == nil or revision == repeat_ban_cache.snapshot.revision) and now-(repeat_ban_cache.checked_at or 0) < 10 then
-		return repeat_ban_cache.snapshot
+	local cache = repeat_ban_cache
+	if not force and now-(cache.checked_at or 0) < 10 then
+		if cache.snapshot and (not revision or revision == cache.snapshot.revision) then return cache.snapshot end
+		if cache.error and revision == cache.error_revision then return nil,cache.error end
 	end
-	local fp,err,code = io.open(cpath .. 'repeat_bans.json','rb')
+	local body,err = repeat_ban_read_body(cpath .. '.repeat-bans/repeat_bans.json')
 	local snapshot
-	if not fp then
-		if code ~= 2 then return nil,'read_failed' end
-		snapshot = {version=1,revision=string.rep('0',32),bans={}}
-	else
-		local body = fp:read(1048577)
-		fp:close()
-		if type(body) ~= 'string' or #body > 1048576 then return nil,'size_limit' end
-		local ok,value = pcall(json.decode,body)
-		if not ok or type(value) ~= 'table' or value.version ~= 1 or type(value.revision) ~= 'string' or #value.revision ~= 32 or not string.match(value.revision,'^[0-9a-f]+$') or type(value.bans) ~= 'table' or #value.bans > 4096 then return nil,'invalid_snapshot' end
-		local fields = 0
-		for key in pairs(value) do if key ~= 'version' and key ~= 'revision' and key ~= 'bans' then return nil,'invalid_snapshot' end; fields=fields+1 end
-		if fields ~= 3 then return nil,'invalid_snapshot' end
-		local seen,count = {},0
-		for key,row in pairs(value.bans) do
-			if type(key) ~= 'number' or key < 1 or key > #value.bans or key ~= math.floor(key) or not repeat_ban_valid_record(row) then return nil,'invalid_record' end
-			local identity = row.site .. '\0' .. row.ip
-			if seen[identity] then return nil,'duplicate_record' end
-			seen[identity],count = true,count+1
-		end
-		if count ~= #value.bans then return nil,'invalid_snapshot' end
-		snapshot = value
-	end
+	if body then snapshot,err = repeat_ban_decode_snapshot(body) end
+	cache.checked_at,cache.error,cache.error_revision = now,err,revision
+	if not snapshot then cache.snapshot,cache.by_site = nil,nil; return nil,err end
 	local by_site = {}
 	for _,row in ipairs(snapshot.bans) do
 		by_site[row.site] = by_site[row.site] or {}
 		by_site[row.site][row.ip] = row
 	end
-	repeat_ban_cache.snapshot,repeat_ban_cache.checked_at,repeat_ban_cache.by_site = snapshot,now,by_site
+	cache.snapshot,cache.by_site = snapshot,by_site
 	shared:safe_add('repeat:v1:revision',snapshot.revision)
 	return snapshot
 end
@@ -397,6 +404,7 @@ function runtime_file_stat(owner,path)
 			int gpt_fw_fstat(int fd, void *buf) __asm__("fstat");
 			int gpt_fw_fchmod(int fd, unsigned int mode) __asm__("fchmod");
 			int gpt_fw_fchown(int fd, unsigned int uid, unsigned int gid) __asm__("fchown");
+			long gpt_fw_read(int fd, void *buf, unsigned long count) __asm__("read");
 			long gpt_fw_write(int fd, const void *buf, unsigned long count) __asm__("write");
 			int gpt_fw_fsync(int fd) __asm__("fsync");
 		]])
@@ -434,7 +442,7 @@ function runtime_lock_metadata(owner,path)
 		and verified.mode == mode and verified.dev == named.dev and verified.ino == named.ino
 end
 
-function repeat_ban_lock(path)
+function repeat_ban_ffi()
 	local ffi = repeat_ban_cache.lock_ffi
 	if ffi == nil then
 		local available,module = pcall(require,'ffi')
@@ -448,12 +456,42 @@ function repeat_ban_lock(path)
 		end
 		repeat_ban_cache.lock_ffi = ffi or false
 	end
+	return ffi
+end
+
+function repeat_ban_read_body(path)
+	local ffi = repeat_ban_ffi()
 	if not ffi then return nil,'lock_unsupported' end
+	local fd = ffi.C.open(path,657408) -- O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC
+	if fd < 0 then
+		local err = ffi.errno()
+		return nil,err == 2 and 'snapshot_missing' or err == 13 and 'snapshot_denied' or 'read_failed'
+	end
+	local ok,body,err = pcall(function()
+		local info = runtime_file_stat({ffi=ffi},fd)
+		if not info or info.nlink ~= 1 or info.mode ~= 384 then return nil,'snapshot_metadata' end
+		local chunks,size,buf = {},0,ffi.new('char[8192]')
+		while size <= 1048576 do
+			local n = tonumber(ffi.C.gpt_fw_read(fd,buf,math.min(8192,1048577-size)))
+			if not n or n < 0 then return nil,'read_failed' end
+			if n == 0 then return table.concat(chunks) end
+			chunks[#chunks+1],size = ffi.string(buf,n),size+n
+		end
+		return nil,'size_limit'
+	end)
+	ffi.C.close(fd)
+	if not ok then return nil,'read_failed' end
+	return body,err
+end
+
+function repeat_ban_lock(path)
+	local ffi = repeat_ban_ffi()
+	if not ffi then return nil,'lock_unsupported' end
+	local lock_path = path or (cpath .. '.repeat-bans/.repeat-bans.lock')
 	local fd
 	local ok,locked = pcall(function()
-		-- Linux x64/arm64: O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC, mode 0600.
-		-- Open after worker fork on every acquisition; never unlink this inode.
-		fd = ffi.C.open(path or (cpath .. '.repeat-bans.lock'),655426,ffi.new('unsigned int',384))
+		-- The installer owns creation of the permanent escalation lock.
+		fd = ffi.C.open(lock_path,path and 655426 or 657410,ffi.new('unsigned int',384))
 		if fd < 0 then fd=nil; return false end
 		return ffi.C.flock(fd,6) == 0 -- LOCK_EX|LOCK_NB
 	end)
@@ -465,6 +503,12 @@ function repeat_ban_lock(path)
 	if path then
 		local checked,valid = pcall(runtime_lock_metadata,owner,string.sub(path,1,-6))
 		if not checked or not valid then repeat_ban_unlock(owner); return nil,'lock_metadata' end
+	else
+		local held,named = runtime_file_stat(owner,fd),runtime_file_stat(owner,lock_path)
+		if not held or not named or held.nlink ~= 1 or held.mode ~= 384
+			or held.dev ~= named.dev or held.ino ~= named.ino then
+			repeat_ban_unlock(owner); return nil,'lock_metadata'
+		end
 	end
 	return owner
 end
@@ -476,13 +520,14 @@ function repeat_ban_unlock(owner)
 	end
 end
 
-function runtime_atomic_write(path, body, owner)
+function runtime_atomic_write(path, body, owner, verify_snapshot)
 	if type(owner) ~= 'table' or not owner.fd then return false end
 	local temporary = path .. '.' .. ngx.md5(body .. tostring(ngx.now()) .. tostring(ngx.worker.pid())) .. '.tmp'
 	local fd,created
 	local verified,result = pcall(function()
 		local metadata,err = runtime_file_stat(owner,path)
 		if not metadata and err ~= 2 then return false end
+		if verify_snapshot and (not metadata or metadata.nlink ~= 1 or metadata.mode ~= 384) then return false end
 		-- O_EXCL prevents following/reusing a stale or attacker-chosen temporary inode.
 		fd = owner.ffi.C.open(temporary,655553,owner.ffi.new('unsigned int',384))
 		if fd < 0 then fd=nil; return false end
@@ -508,7 +553,8 @@ function runtime_atomic_write(path, body, owner)
 		if c.gpt_fw_fsync(fd) ~= 0 then return false end
 		local closing = fd; fd=nil
 		if c.close(closing) ~= 0 then return false end
-		if read_file_body(temporary) ~= body then return false end
+		local readback = verify_snapshot or read_file_body
+		if readback(temporary) ~= body then return false end
 		local latest = runtime_file_stat(owner,path)
 		if metadata and (not latest or latest.dev ~= metadata.dev or latest.ino ~= metadata.ino
 			or latest.mode ~= metadata.mode or latest.uid ~= metadata.uid or latest.gid ~= metadata.gid) then return false end
@@ -536,17 +582,9 @@ function repeat_ban_write(bans, owner)
 	local array = #bans == 0 and '[]' or json.encode(bans)
 	local body = '{"version":1,"revision":"' .. snapshot.revision .. '","bans":' .. array .. '}'
 	if #body > 1048576 then return false,'size_limit' end
-	local path = cpath .. '.repeat_bans.' .. snapshot.revision .. '.tmp'
-	local fp = io.open(path,'wb')
-	if not fp then return false,'write_failed' end
-	local written = fp:write(body)
-	local flushed = fp:flush()
-	local closed = fp:close()
-	if not written or not flushed or not closed then
-		os.remove(path)
+	if not runtime_atomic_write(cpath .. '.repeat-bans/repeat_bans.json',body,owner,repeat_ban_read_body) then
 		return false,'write_failed'
 	end
-	if not os.rename(path,cpath .. 'repeat_bans.json') then os.remove(path); return false,'rename_failed' end
 	-- The durable file is authoritative; eviction of this hint cannot revoke a ban.
 	ngx.shared.free_waf:delete('repeat:v1:revision')
 	ngx.shared.free_waf:safe_set('repeat:v1:revision',snapshot.revision)
@@ -658,15 +696,15 @@ function repeat_ban_clear(target_ips, site, reset_counts, expected_revision)
 	local enabled = false
 	for name in pairs(site_config) do if repeat_ban_policy(name) then enabled=true; break end end
 	if not enabled then
-		local snapshot = repeat_ban_snapshot(true)
-		if not snapshot then return false end
+		local snapshot,err = repeat_ban_snapshot(true)
+		if not snapshot then repeat_ban_warning(err); return false end
 		local has_state = #snapshot.bans > 0
 		if not has_state then
 			for _,key in ipairs(ngx.shared.free_waf:get_keys(0)) do
 				if repeat_ban_state_identity(key) then has_state=true; break end
 			end
 		end
-		-- An unused optional feature must not make legacy unban depend on FFI.
+		-- A verified empty store requires no writer lock.
 		if not has_state then return true end
 	end
 	local owner,lock_error = repeat_ban_lock()
@@ -2588,7 +2626,7 @@ function min_route()
 	if ngx.var.server_name == 'gpt-firewall-health.invalid' then
 		local nonce = string.match(uri or '', '^/_gpt_firewall_health/([0-9a-f]+)$')
 		if nonce and #nonce == 32 then
-			return_message(200, {product='aapanel GPT Firewall', version='0.1.15',
+			return_message(200, {product='aapanel GPT Firewall', version='0.1.16',
 				nonce=nonce, worker_pid=ngx.worker.pid()})
 		else
 			ngx.exit(404)

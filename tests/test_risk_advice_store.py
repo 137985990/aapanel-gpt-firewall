@@ -248,6 +248,27 @@ class ScopedBanStoreTest(unittest.TestCase):
         self.assertEqual(self.store.snapshot(), dict(version=1, revision='0' * 32, entries=[]))
         self.assertEqual(list(self.root.iterdir()), [])
 
+    @unittest.skipUnless(os.name == 'posix', 'requires POSIX snapshot modes')
+    def test_manual_and_automatic_snapshot_permissions_remain_independent(self):
+        automatic = self.root / 'repeat_bans.json'
+        automatic.write_text(json.dumps(dict(version=1, revision='0' * 32, bans=[])))
+        auto_store = ban_store.BanEscalationStore(automatic)
+        self.write_snapshot(dict(version=1, revision='0' * 32, entries=[]))
+        for mode in (0o600, 0o640, 0o644, 0o664, 0o666):
+            with self.subTest(mode=oct(mode)):
+                self.path.chmod(mode)
+                automatic.chmod(mode)
+                if mode & 0o022:
+                    with self.assertRaises(ValueError):
+                        self.store.snapshot()
+                else:
+                    self.assertEqual(self.store.snapshot()['entries'], [])
+                if mode == 0o600:
+                    self.assertEqual(auto_store.read_snapshot()['bans'], [])
+                else:
+                    with self.assertRaises(ValueError):
+                        auto_store.read_snapshot()
+
     def test_add_exact_schema_finite_expiry_and_read_only_snapshot(self):
         snapshot = self.add()
         self.assertEqual(set(snapshot), {'version', 'revision', 'entries'})

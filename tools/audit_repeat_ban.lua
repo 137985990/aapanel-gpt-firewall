@@ -1,6 +1,9 @@
 -- Production helpers with memory-only clock, storage and shared dictionaries.
 local source = assert(rawget(_G, 'WAF_RUNTIME_SOURCE'))
 local json = require 'cjson'
+local state = '/fixture/.repeat-bans/'
+local snapshot,lock_file = state..'repeat_bans.json',state..'.repeat-bans.lock'
+local empty = '{"version":1,"revision":"'..string.rep('0',32)..'","bans":[]}'
 local now, passed, failures = 100000, 0, {}
 local function check(name, fn)
     local ok, err = pcall(fn)
@@ -37,7 +40,7 @@ local function dictionary()
 end
 local function fixture(kernel)
     now=100000
-    local f={files={},drops={},logs={},reads=0,writes=0,cache={}}
+    local f={files={[snapshot]=empty,[lock_file]=''},drops={},logs={},reads=0,writes=0,cache={}}
     kernel=kernel or {next_fd=10,descriptors={},opens=0,closes=0}
     f.kernel=kernel
     local env=setmetatable({}, {__index=_G})
@@ -55,16 +58,47 @@ local function fixture(kernel)
     local ffi={os='Linux',arch='x64',C={}}
     f.ffi=ffi
     function ffi.cdef() if f.cdef_failure then error('ffi declaration unavailable') end end
-    function ffi.new(_,value) return value end
+    function ffi.new(kind,value)
+        if kind=='struct gpt_fw_stat[1]' then return {[0]={}} end
+        if kind=='char[8192]' then return {} end
+        return value
+    end
+    function ffi.errno() return f.errno or 2 end
+    function ffi.string(buf,n) return buf.data:sub(1,n) end
     function ffi.C.open(path,flags,mode)
-        assert(path==env.cpath..'.repeat-bans.lock','unexpected lock path')
-        assert(flags==655426,'lock must use Linux O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC')
-        assert(mode==384,'lock mode must be 0600')
-        kernel.opens=kernel.opens+1
-        if f.open_failure or f.symlink_lock then return -1 end
-        local fd=kernel.next_fd; kernel.next_fd=fd+1; kernel.descriptors[fd]=true
+        f.open_attempts=(f.open_attempts or 0)+1
+        assert(path:sub(1,#state)==state,'must not access the program directory')
+        if flags==657410 then
+            assert(path==lock_file and mode==384)
+            kernel.opens=kernel.opens+1
+            if f.open_failure or f.symlink_lock then return -1 end
+        elseif flags==655553 then
+            assert(path:match('%.tmp$') and mode==384)
+            f.writes=f.writes+1
+            if f.write_failure or f.files[path]~=nil then return -1 end
+            f.files[path]=''
+        else assert(flags==657408,'read must be nonblocking and must not follow links') end
+        if f.files[path]==nil then return -1 end
+        local fd=kernel.next_fd; kernel.next_fd=fd+1; kernel.descriptors[fd]={path=path,pos=0,lock=flags==657410}
         return fd
     end
+    function ffi.C.gpt_fw_fstat(fd,buf)
+        local path=assert(kernel.descriptors[fd]).path
+        buf[0]={mode=32768+384,dev=1,ino=path,nlink=1,uid=1000,gid=1000}; return 0
+    end
+    function ffi.C.gpt_fw_fchmod() return 0 end
+    function ffi.C.gpt_fw_read(fd,buf,n)
+        local d=assert(kernel.descriptors[fd])
+        if d.pos==0 and d.path==snapshot then f.reads=f.reads+1 end
+        buf.data=f.files[d.path]:sub(d.pos+1,d.pos+n)
+        d.pos=d.pos+#buf.data
+        return #buf.data
+    end
+    function ffi.C.gpt_fw_write(fd,body,n)
+        local p=assert(kernel.descriptors[fd]).path
+        f.files[p]=f.files[p]..body:sub(1,n); return n
+    end
+    function ffi.C.gpt_fw_fsync() return f.flush_failure and -1 or 0 end
     function ffi.C.flock(fd,operation)
         assert(kernel.descriptors[fd] and operation==6,'lock must be exclusive and nonblocking')
         if kernel.held or f.flock_failure then return -1 end
@@ -72,7 +106,8 @@ local function fixture(kernel)
     end
     function ffi.C.close(fd)
         assert(kernel.descriptors[fd],'closing an unknown descriptor')
-        kernel.descriptors[fd]=nil; kernel.closes=kernel.closes+1
+        if kernel.descriptors[fd].lock then kernel.closes=kernel.closes+1 end
+        kernel.descriptors[fd]=nil
         if kernel.held==fd then kernel.held=nil end
         return 0
     end
@@ -81,25 +116,11 @@ local function fixture(kernel)
         if f.no_ffi then error('ffi unavailable') end
         return ffi
     end
-    env.io={open=function(path,mode)
-        if mode=='rb' then
-            f.reads=f.reads+1
-            if f.files[path]==nil then return nil,'missing',2 end
-            return {read=function(_,size) return string.sub(f.files[path],1,size) end,close=function() return true end}
-        end
-        assert(mode=='wb','unexpected IO mode '..tostring(mode))
-        f.writes=f.writes+1
-        if f.write_failure then return nil,'disk full',28 end
-        local content=''
-        return {write=function(_,data) content=content..data; f.files[path]=content; return true end,
-            flush=function() if f.flush_failure then return nil end; return true end,
-            close=function() return true end}
-    end}
     env.os={rename=function(a,b)
         if f.rename_failure then return nil,'rename failed' end
         f.files[b],f.files[a]=f.files[a],nil; return true
     end,remove=function(path)
-        assert(path~=env.cpath..'.repeat-bans.lock','never unlink the fixed lock inode')
+        assert(path~=lock_file,'never unlink the fixed lock inode')
         f.files[path]=nil; return true
     end,time=function() return now end}
     env.write_drop_ip_entry=function(...) f.drops[#f.drops+1]={...}; return true end
@@ -108,7 +129,8 @@ local function fixture(kernel)
     env.uri_request_args={}
     local helpers={'is_runtime_ban_ipv4','is_runtime_ban_ip','endpoint_normalize_ip','trim_string',
         'get_return_state','repeat_ban_policy','repeat_ban_state_key','repeat_ban_state_identity',
-        'repeat_ban_valid_record','repeat_ban_snapshot','repeat_ban_lock','repeat_ban_unlock',
+        'ban_snapshot_wire_shape','repeat_ban_valid_record','repeat_ban_decode_snapshot','repeat_ban_snapshot','repeat_ban_ffi','repeat_ban_read_body',
+        'runtime_file_stat','runtime_atomic_write','repeat_ban_lock','repeat_ban_unlock',
         'repeat_ban_write','repeat_ban_warning','repeat_ban_event','repeat_ban_rows',
         'repeat_ban_guard','repeat_ban_clear','remove_repeat_ban'}
     for _,name in ipairs(helpers) do
@@ -135,6 +157,22 @@ check('policy absence and disabled never creates state or touches disk',function
     local f=fixture(); f.env.site_config['fixture.example'].repeat_ban_policy=nil
     for _=1,30 do assert(not f:next_event()) end
     assert(f.reads==0 and f.writes==0 and #f.env.ngx.shared.free_waf:get_keys()==0)
+end)
+check('snapshot diagnostic distinguishes missing from denied without exposing a path',function()
+    local f=fixture(); f.files[snapshot]=nil
+    for _,case in ipairs({{2,'snapshot_missing'},{13,'snapshot_denied'},{5,'read_failed'}}) do
+        f.errno=case[1]
+        local data,err=f.env.repeat_ban_read_body(snapshot)
+        assert(data==nil and err==case[2],tostring(err))
+    end
+end)
+check('snapshot allows exactly one MiB and rejects the first additional byte',function()
+    local f=fixture()
+    f.files[snapshot]=empty..string.rep(' ',1048576-#empty)
+    assert(f.env.repeat_ban_read_body(snapshot)==f.files[snapshot])
+    f.files[snapshot]=f.files[snapshot]..' '
+    local data,err=f.env.repeat_ban_read_body(snapshot)
+    assert(data==nil and err=='size_limit' and not next(f.kernel.descriptors))
 end)
 check('strict policy validation',function()
     local invalid={false,{enabled=true,window_seconds=86400,tiers={}},
@@ -306,16 +344,50 @@ check('disk write flush or rename failure cannot invent a long ban',function()
         local f=fixture(); f[failure]=true
         for _=1,5 do assert(not f:next_event()) end
         assert(#f:rows()==0 and #f.drops==0)
-        assert(f.files['/fixture/repeat_bans.json']==nil)
+        assert(f.files[snapshot]==empty)
     end
 end)
 check('corrupt and oversized snapshots never become new bans',function()
     for _,content in ipairs({'broken','[]',string.rep('x',1048577)}) do
-        local f=fixture(); f.files['/fixture/repeat_bans.json']=content
+        local f=fixture(); f.files[snapshot]=content
         for _=1,5 do assert(not f:next_event()) end
         local rows=f:rows(); assert(rows==nil or #rows==0)
         assert(#f.drops==0 and f.writes==0)
     end
+end)
+check('ambiguous wire shapes cannot be reported as an empty list or overwritten',function()
+    local valid=fixture()
+    for _=1,5 do valid:next_event() end
+    local saved=valid.files[snapshot]
+    assert(valid.env.repeat_ban_decode_snapshot(saved))
+    local cases={
+        (empty:gsub('"bans":%[%]','"bans":{}')),
+        (empty:gsub('"version":1','"version":1,"\\u0076ersion":1')),
+        (empty:gsub('"version":1','"version":1.0')),
+        (saved:gsub('"threshold":5','"threshold":5e0')),
+        (saved:gsub('"reason":"cc"','"reason":"cc","reason":"cc"'))
+    }
+    for i,body in ipairs(cases) do
+        assert(body~=empty and body~=saved,'unchanged test input '..i)
+        local f=fixture()
+        f.files[snapshot]=body
+        assert(not f.env.repeat_ban_snapshot(true),'accepted ambiguous snapshot '..i)
+        assert(not f:rows(),'unavailable must not be a zero-row result')
+        for _=1,5 do assert(not f:next_event()) end
+        assert(f.writes==0 and f.files[snapshot]==body)
+    end
+end)
+check('unreadable snapshot invalidates the worker view and retries are bounded',function()
+    local f=fixture(); for _=1,5 do f:next_event() end
+    local stored=f.files[snapshot]
+    f.files[snapshot]=nil
+    assert(not f.env.repeat_ban_snapshot(true))
+    assert(not f.cache.snapshot and not f.cache.by_site,'stale entries would still appear active')
+    local opens=f.open_attempts
+    for _=1,100 do assert(not f:rows()) end
+    assert(f.open_attempts==opens)
+    f.files[snapshot]=stored; now=now+10
+    assert(#f:rows()==1)
 end)
 check('busy or full shared memory cannot escalate or evict existing counters',function()
     local f=fixture(); local owner=assert(f.env.repeat_ban_lock())
@@ -346,23 +418,22 @@ check('writer exclusion survives shared-memory eviction until rename completes',
     local rows=b:rows()
     assert(#rows==1 and rows[1].ip=='192.0.2.2','successful unban was overwritten')
 end)
-check('absent optional state does not require FFI to clear legacy bans',function()
-    local f=fixture(); f.no_ffi=true
+check('empty installed state does not require taking a writer lock to clear legacy bans',function()
+    local f=fixture()
     f.env.site_config['fixture.example'].repeat_ban_policy=nil
     assert(f.env.repeat_ban_clear({['192.0.2.1']=true}))
-    assert(f.kernel.opens==0 and f.writes==0 and f.cache.lock_ffi==nil)
+    assert(f.kernel.opens==0 and f.writes==0)
     f.env.ngx.shared.free_waf.full=true
     assert(f.env.repeat_ban_clear({['192.0.2.1']=true},nil,true))
-    assert(f.kernel.opens==0 and f.writes==0 and f.cache.lock_ffi==nil)
+    assert(f.kernel.opens==0 and f.writes==0)
 end)
 check('disabled persisted state cannot be silently skipped when FFI is unavailable',function()
     local f=fixture(); for _=1,5 do f:next_event() end
-    local snapshot=f.files['/fixture/repeat_bans.json']
+    local saved=f.files[snapshot]
     f.env.site_config['fixture.example'].repeat_ban_policy.enabled=false
     f:restart(); f.no_ffi=true
     assert(not f.env.repeat_ban_clear({['192.0.2.1']=true}))
-    assert(f.files['/fixture/repeat_bans.json']==snapshot and #f:rows()==1)
-    assert(#f.logs>0)
+    assert(f.files[snapshot]==saved and not f:rows())
 end)
 check('disabled history-only state cannot be silently skipped when FFI is unavailable',function()
     local f=fixture(); assert(not f:next_event())

@@ -19,6 +19,10 @@ class BanManagementBackendTest(unittest.TestCase):
     def setUp(self):
         fixtures.RiskAdviceBackendTest.setUp(self)
         (self.root / 'repeat_bans.json').unlink()
+        self.repeat = self.root / '.repeat-bans/repeat_bans.json'
+        self.repeat.parent.mkdir(exist_ok=True)
+        self.repeat.write_text(json.dumps(dict(version=1, revision='0' * 32, bans=[])))
+        self.repeat.chmod(0o600)
         (self.root / 'drop_ip.log').write_text('')
         self.now = int(time.time())
         self.runtime = dict(status=True, schema_version=1, rows=[],
@@ -119,10 +123,26 @@ class BanManagementBackendTest(unittest.TestCase):
         self.public.httpGet.assert_not_called()
 
     def test_corrupt_store_is_partial_not_silently_empty(self):
-        (self.root / 'repeat_bans.json').write_text('{broken')
+        self.repeat.write_text('{broken')
         result = self.call('get_active_bans')
         self.assertTrue(result['coverage']['partial'])
         self.assertIn('repeat_bans', result['coverage']['unavailable_sources'])
+
+    def test_missing_installed_snapshot_is_unavailable_even_if_legacy_is_valid(self):
+        (self.root / 'repeat_bans.json').write_bytes(self.repeat.read_bytes())
+        self.repeat.unlink()
+        result = self.call('get_active_bans')
+        self.assertTrue(result['coverage']['partial'])
+        self.assertIn('repeat_bans', result['coverage']['unavailable_sources'])
+        self.assertFalse(self.repeat.exists())
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX permissions')
+    def test_snapshot_rejected_by_worker_mode_is_also_unknown_to_panel(self):
+        self.repeat.chmod(0o644)
+        result = self.call('get_active_bans')
+        self.assertIn('repeat_bans', result['coverage']['unavailable_sources'])
+        self.assertTrue(result['coverage']['partial'])
+        self.assertEqual(self.repeat.stat().st_mode & 0o777, 0o644)
 
     def history(self, rows):
         (self.root / 'drop_ip.log').write_text('\n'.join(json.dumps(row) for row in rows))
@@ -268,7 +288,7 @@ class BanManagementBackendTest(unittest.TestCase):
                       expires_at=self.now+590, duration=600, trigger_count=5,
                       window_seconds=86400, threshold=5, reason='cc', path='/')
         snapshot = dict(version=1, revision='d' * 32, bans=[record])
-        (self.root / 'repeat_bans.json').write_text(json.dumps(snapshot))
+        self.repeat.write_text(json.dumps(snapshot))
         self.assertEqual(self.call('get_active_bans')['rows'][0]['enforcement'], 'disabled')
         self.sites['fixture.example']['repeat_ban_policy'] = dict(enabled=True, window_seconds=86400,
             tiers=[dict(threshold=5, ban_seconds=600)])

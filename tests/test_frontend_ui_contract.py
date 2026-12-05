@@ -273,7 +273,7 @@ class FrontendUiContractTest(unittest.TestCase):
             "ipstats_tbody",
             "ipstats_refresh",
             "ipstats_site_filter",
-            "ipstats_ban_all",
+            "ban-current-all-sites",
             "uristats_days",
             "uristats_site_filter",
             "uristats_refresh",
@@ -1082,6 +1082,9 @@ class FrontendUiContractTest(unittest.TestCase):
                 elif selector == "overview_active_bans":
                     self.assertIn("render_current_ban_badge('overview')", body)
                     self.assertIn("#" + selector, self._object_function_body("render_current_ban_badge"))
+                elif selector == "overview_blocked_ip_table":
+                    self.assertIn("render_overview_ban_rows", body)
+                    self.assertIn("#" + selector, self._object_function_body("render_overview_ban_rows"))
                 elif selector == "overview_dashboard_shield":
                     self.assertIn("#" + selector, self._object_function_body("render_runtime_status"))
                 else:

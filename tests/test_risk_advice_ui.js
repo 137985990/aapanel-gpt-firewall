@@ -568,6 +568,11 @@ for (const kind of ['site', 'leave', 'close', 'reinit', 'risk-reinit', 'reload',
     if (between) { stale.resolve(report()); timer = h.timers.get(h.waf._risk_all.timer).callback; }
     transitionAll(h, kind);
     if (!between) assert.ok(stale.aborted);
+    // Reopening the shell owns a new, deferred current-ban read; drain it before replaying stale risk callbacks.
+    if (kind === 'reinit' || kind === 'reload') {
+      const start=h.requests.length; h.tick(0);
+      assert.deepEqual(h.requests.slice(start).map(r=>r.method),['get_active_bans']);
+    }
     const count = h.requests.length, before = [allRows(h), progress(h), h.$('#risk-advice-site-coverage').html(), h.$('#risk-advice-status').text()];
     stale.options.success(report()); stale.options.error({}, 'timeout'); stale.options.complete({}, 'success');
     if (timer) timer(); h.tick(100);

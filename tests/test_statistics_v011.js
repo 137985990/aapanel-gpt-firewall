@@ -72,7 +72,7 @@ function harness() {
     load() { throw new Error('Read-only UI must not block the map'); }, close() {},
     confirm(message, options, yes, cancel) { confirms.push({ message, options, yes, cancel }); return nextId++; },
   };
-  const context = vm.createContext({ $, window, document, layer, console, bt: {},
+  const context = vm.createContext({ $, window, document, layer, console, URL, bt: {},
     Date: class extends Date { static now() { return Date.UTC(2026, 9, 22) + now; } },
     setTimeout(callback, delay) { const id = nextId++; timers.set(id, { callback, delay, due: now + delay }); return id; },
     clearTimeout(id) { timers.delete(id); },

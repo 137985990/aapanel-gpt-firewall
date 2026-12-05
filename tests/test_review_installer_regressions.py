@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shlex
+import stat
 import sys
 import unittest
 from unittest import mock
@@ -25,6 +26,112 @@ def fixture(kind):
 
 
 class InstallerReviewRegressions(unittest.TestCase):
+    def test_repeat_first_migration_rejects_a_draining_worker_after_include_removal(self):
+        with fixture(offline.OfflineInstallerTest) as t:
+            t.set_active(False)
+            t.write(t.root / 'proc/805/comm', 'nginx\n')
+            t.write(t.root / 'proc/805/cmdline', 'nginx: worker process is shutting down\x00')
+            (t.runtime / 'repeat_bans.json').write_bytes(offline.repeat_snapshot())
+            result = t.run_installer()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('旧', result.stderr)
+            self.assertFalse((t.runtime / '.repeat-bans').exists())
+            self.assertEqual((t.runtime / 'init.lua').read_text(), offline.OLD_LUA)
+
+    def test_repeat_installer_does_not_wait_for_or_replace_existing_lock(self):
+        for location in ('legacy', 'installed'):
+            with self.subTest(location=location), fixture(offline.OfflineInstallerTest) as t:
+                t.set_active(False)
+                if location == 'installed':
+                    result = t.run_installer()
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    lock = t.runtime / offline.REPEAT_LOCK
+                    self.assertTrue(lock.is_file(), 'new permanent lock missing')
+                else:
+                    lock = t.runtime / '.repeat-bans.lock'
+                    lock.touch(mode=0o600)
+                inode = lock.stat().st_ino
+                with lock.open('r+b') as stream:
+                    if os.name == 'posix':
+                        import fcntl
+                        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    else:
+                        import msvcrt
+                        msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                    result = t.run_installer()
+                self.assertNotEqual(result.returncode, 0, 'installer ignored an occupied lock')
+                self.assertIn('锁', result.stderr)
+                self.assertEqual(lock.stat().st_ino, inode)
+                if location == 'legacy':
+                    self.assertFalse((t.runtime / '.repeat-bans').exists())
+
+    def test_repeat_linked_legacy_files_are_not_migrated(self):
+        for name in ('repeat_bans.json', '.repeat-bans.lock'):
+            with self.subTest(name=name), fixture(offline.OfflineInstallerTest) as t:
+                t.set_active(False)
+                reference = t.root / 'retained-fixture'
+                body = offline.repeat_snapshot() if name.endswith('.json') else b''
+                reference.write_bytes(body)
+                try:
+                    os.link(str(reference), str(t.runtime / name))
+                except OSError as error:
+                    self.skipTest('filesystem does not support hard links: ' + str(error))
+                result = t.run_installer()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(reference.read_bytes(), body)
+                self.assertEqual(reference.stat().st_nlink, 2)
+                self.assertFalse((t.runtime / '.repeat-bans').exists())
+
+    def test_repeat_incomplete_preexisting_directory_is_not_a_first_install(self):
+        with fixture(offline.OfflineInstallerTest) as t:
+            t.set_active(False)
+            (t.runtime / '.repeat-bans').mkdir(mode=0o700)
+            legacy = t.runtime / 'repeat_bans.json'
+            legacy.write_bytes(offline.repeat_snapshot())
+            result = t.run_installer()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(list((t.runtime / '.repeat-bans').iterdir()), [])
+            self.assertEqual(legacy.read_bytes(), offline.repeat_snapshot())
+
+    def test_repeat_first_publication_then_code_failure_requires_explicit_recovery(self):
+        with fixture(offline.OfflineInstallerTest) as t:
+            t.set_active(False)
+            legacy = t.runtime / 'repeat_bans.json'
+            legacy.write_bytes(offline.repeat_snapshot())
+            t.write(t.root / 'fail-candidate-test', '1')
+            result = t.run_installer()
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(t.status()['rollback'], 'restored')
+            target = t.runtime / offline.REPEAT_JSON
+            self.assertTrue(target.is_file(), 'no published data to recover')
+            self.assertEqual(target.read_bytes(), legacy.read_bytes())
+            (t.root / 'fail-candidate-test').unlink()
+            legacy.write_bytes(offline.repeat_snapshot('b'))
+            result = t.run_installer()
+            self.assertNotEqual(result.returncode, 0, 'retry must not select between diverging stores')
+            self.assertEqual(target.read_bytes(), offline.repeat_snapshot())
+            self.assertEqual(legacy.read_bytes(), offline.repeat_snapshot('b'))
+            self.assertEqual((t.runtime / 'init.lua').read_text(), offline.OLD_LUA)
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX modes and symlinks')
+    def test_repeat_store_with_wrong_mode_or_link_is_rejected_not_repaired(self):
+        for name in (offline.REPEAT_JSON, offline.REPEAT_LOCK):
+            with self.subTest(name=name), fixture(offline.OfflineInstallerTest) as t:
+                installed = t.run_installer()
+                self.assertEqual(installed.returncode, 0, installed.stderr)
+                target = t.runtime / name
+                target.chmod(0o644)
+                result = t.run_installer()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o644)
+                other = t.root / 'separate-fixture'
+                target.rename(other)
+                target.symlink_to(other)
+                result = t.run_installer()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(target.is_symlink())
+                self.assertEqual(stat.S_IMODE(other.stat().st_mode), 0o644)
+
     @unittest.skipUnless(os.name == 'posix' and getattr(os, 'geteuid', lambda: 1)() == 0,
                          'Ownership race requires Linux root')
     def test_storage_metadata_race_cannot_chown_program_through_symlink(self):
@@ -98,10 +205,25 @@ exec(source)
             original = blacklist.read_bytes()
             dump = t.root / 'nginx-dump.txt'
             t.write(dump, 'user www;\n' + dump.read_text())
+            # Feed the offline installer real unprivileged credentials, not the test runner's root status.
+            get_status = ('import os,sys; os.setgroups([]); os.setgid(int(sys.argv[2])); '
+                          'os.setuid(int(sys.argv[1])); print(open("/proc/self/status").read())')
+            status = subprocess.check_output([sys.executable, '-B', '-c', get_status,
+                                              str(account.pw_uid), str(account.pw_gid)], text=True)
+            t.write(t.root / 'proc/208/cmdline', 'nginx: master process\0')
+            t.write(t.root / 'proc/209/cmdline', 'nginx: worker process\0')
+            t.write(t.root / 'proc/209/status', status)
+            (t.runtime / 'repeat_bans.json').write_bytes(offline.repeat_snapshot())
             result = t.run_installer()
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual((t.runtime / offline.REPEAT_JSON).read_bytes(), offline.repeat_snapshot())
+            self.assertEqual(sum('-s reload' in call for call in t.calls()), 1)
             self.assertEqual(blacklist.read_bytes(), original)
             self.assertEqual(blacklist.stat().st_uid, account.pw_uid)
+            for relative, mode in (('.repeat-bans', 0o700), (offline.REPEAT_JSON, 0o600), (offline.REPEAT_LOCK, 0o600)):
+                info = (t.runtime / relative).stat()
+                self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)),
+                                 (account.pw_uid, account.pw_gid, mode))
             script = '''import os, sys
 from pathlib import Path
 from ban_store import BanStore
@@ -110,6 +232,12 @@ os.setgroups([])
 os.setgid(int(sys.argv[3]))
 os.setuid(int(sys.argv[2]))
 assert not os.access(root, os.W_OK)
+repeat = root / '.repeat-bans'
+with (repeat / '.repeat-bans.lock').open('r+b'):
+    temporary = repeat / '.fixture'
+    temporary.write_bytes((repeat / 'repeat_bans.json').read_bytes())
+    temporary.chmod(0o600)
+    os.replace(temporary, repeat / 'repeat_bans.json')
 for name in ('rule/ip_black.json', '.statistics/total.json'):
     store = BanStore(root / name)
     with store._transaction():
@@ -326,24 +454,25 @@ exec(source)
             payload = package.archive({
                 'install.sh': (t.plugin / 'install.sh').read_bytes(),
                 'init.lua': offline.NEW_LUA.encode(),
-                'info.json': b'{"name":"free_waf","versions":"0.1.15"}',
+                'ban_store.py': (t.plugin / 'ban_store.py').read_bytes(),
+                'info.json': b'{"name":"free_waf","versions":"0.1.16"}',
             })
             package.payload = payload
             package.configure_release()
-            release = json.loads(json.dumps(package.release).replace('0.1.1', '0.1.15'))
-            asset = online.ASSET.replace('0.1.1', '0.1.15')
+            release = json.loads(json.dumps(package.release).replace('0.1.1', '0.1.16'))
+            asset = online.ASSET.replace('0.1.1', '0.1.16')
             checksums = (hashlib.sha256(payload).hexdigest() + '  ' + asset + '\n').encode()
             release['assets'][1]['size'] = len(checksums)
-            download = updater.DOWNLOAD_URL + 'v0.1.15/'
+            download = updater.DOWNLOAD_URL + 'v0.1.16/'
             responses = {
                 updater.API_URL + '?per_page=100': json.dumps([release]).encode(),
-                updater.API_URL + '/tags/v0.1.15': json.dumps(release).encode(),
+                updater.API_URL + '/tags/v0.1.16': json.dumps(release).encode(),
                 download + asset: payload, download + 'SHA256SUMS': checksums,
             }
         t.write_json(t.plugin / 'info.json', {'name': 'free_waf', 'versions': '0.1.7'})
         service = updater.UpdateService(t.plugin, test_mode=True,
             transport=lambda url, **kwargs: responses[url], spawn=lambda *a, **k: mock.Mock(pid=123456))
-        started = service.start('v0.1.15')
+        started = service.start('v0.1.16')
         self.assertTrue(started['status'], started)
         return service, started['job_id']
 
@@ -593,7 +722,7 @@ exec(source)
                     t.service._restore_nginx()
                 except ValueError as error:
                     self.fail('Legal Lua must not be parsed as shell: ' + str(error))
-            self.assertEqual([call.args[0][1] for call in command.call_args_list], ['-t', '-T', '-s'])
+            self.assertEqual([args[0][1] for args, _ in command.call_args_list], ['-t', '-T', '-s'])
 
 
 class DomesticMigrationCrashRegressions(unittest.TestCase):

@@ -1,4 +1,5 @@
 import ast
+import inspect
 import re
 import unittest
 from pathlib import Path
@@ -15,7 +16,10 @@ class BackendPolicyTest(unittest.TestCase):
         node = next((node for cls in tree.body if isinstance(cls, ast.ClassDef)
                      for node in cls.body if isinstance(node, ast.FunctionDef) and node.name == name), None)
         self.assertIsNotNone(node, name + " function not found")
-        return '\n'.join(self.backend.splitlines()[node.lineno:node.end_lineno])
+        start = min(item.lineno for item in [node] + node.decorator_list) - 1
+        block = inspect.getblock(self.backend.splitlines(keepends=True)[start:])
+        definition = next(index for index, line in enumerate(block) if line.lstrip().startswith('def '))
+        return ''.join(block[definition + 1:])
 
     def test_ip_stats_uses_ban_store_for_temporary_bans(self):
         body = self._function_body("get_ip_stats")

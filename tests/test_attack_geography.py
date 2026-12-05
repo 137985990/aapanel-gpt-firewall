@@ -155,7 +155,7 @@ class AttackGeographyTest(unittest.TestCase):
             {"code": "US", "name": "United States", "count": 7},
         ])
         self.assertEqual(len(result["attack_regions"]), 3)
-        self.assertEqual(collections.Counter(item.args[0] for item in self.reader.get.call_args_list), {
+        self.assertEqual(collections.Counter(args[0] for args, _ in self.reader.get.call_args_list), {
             "192.0.2.1": 1, "192.0.2.2": 1, "192.0.2.3": 1,
         })
 
@@ -302,7 +302,7 @@ class AttackGeographyTest(unittest.TestCase):
         self.assertEqual(result["attack_geography"]["total"], 4)
         self.assertEqual(result["attack_geography"]["located"], 3)
         self.assertEqual(result["attack_geography"]["unlocated"], 1)
-        self.assertEqual({item.args[0] for item in self.reader.get.call_args_list}, {"192.0.2.1", "192.0.2.2"})
+        self.assertEqual({args[0] for args, _ in self.reader.get.call_args_list}, {"192.0.2.1", "192.0.2.2"})
         self.assertEqual(self.reader.get.call_count, 2)
 
     def test_empty_logs_report_zero_counts_with_available_database(self):

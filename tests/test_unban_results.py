@@ -103,7 +103,7 @@ class UnbanResultsTest(unittest.TestCase):
         del self.backend._free_waf_main__reload_panel_nginx
         with patch('subprocess.run', return_value=types.SimpleNamespace(returncode=0)) as run:
             self.backend._free_waf_main__reload_panel_nginx()
-        self.assertEqual([call.args[0] for call in run.call_args_list], [
+        self.assertEqual([args[0] for args, _ in run.call_args_list], [
             ['/www/server/nginx/sbin/nginx', '-t'],
             ['/www/server/nginx/sbin/nginx', '-s', 'reload'],
         ])
@@ -118,7 +118,8 @@ class UnbanResultsTest(unittest.TestCase):
     def test_ipv6_unban_does_not_touch_ipv4_persistent_rules(self):
         self.assertTrue(self.call(ip='2001:db8::1')['status'])
         self.assertEqual(self.store.load_rules(), [self.exact, self.range])
-        self.assertTrue(self.public.httpGet.call_args_list[0].args[0].endswith('ip=2001%3Adb8%3A%3A1'))
+        args, _ = self.public.httpGet.call_args_list[0]
+        self.assertTrue(args[0].endswith('ip=2001%3Adb8%3A%3A1'))
         self.backend._free_waf_main__reload_panel_nginx.assert_not_called()
 
     def test_ipv6_mapped_tail_does_not_remove_ipv4_ban(self):

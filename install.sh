@@ -42,7 +42,8 @@ fi
 helper_source=$(mktemp "$plugin/.gpt-firewall-helper.XXXXXX")
 trap 'rm -f -- "$helper_source"' EXIT
 cat > "$helper_source" <<'PY'
-import base64, hashlib, hmac, json, os, re, secrets, shutil, stat, sys, tempfile, uuid
+import base64, hashlib, hmac, ipaddress, json, os, re, secrets, shutil, stat, sys, tempfile, uuid
+from contextlib import ExitStack
 from pathlib import Path
 
 root, plugin, mode, *args = sys.argv[1:]
@@ -54,6 +55,7 @@ diagnostic_codes = {
     'nginx_test_failed', 'nginx_reload_failed', 'storage_permissions', 'source_profile', 'migration_conflict',
 }
 resources = {
+    'repeat_bans.json',
     'nginx.conf', 'free_waf.conf', 'init.lua', 'waf.lua', 'free_waf_main.py', 'report_store.py',
     'ban_store.py', 'website_statistics.py', 'update_service.py', 'index.html', 'info.json',
     'rule.json', 'drop_ip.log', 'config.json', 'site.json', 'total.json', 'scan_black.json',
@@ -229,6 +231,7 @@ def fingerprint(path):
 DOMESTIC_LUA_SHA256 = 'ad3c6b78342859fd9f5fa93a50d4cda2176a16ae832580ffe9c3819a47d4e873'
 DOMESTIC_PROFILE = 'bt-free-waf-8.4'
 KNOWN_COMMUNITY_LUA_SHA256 = frozenset({
+    '18b2fa4fb466c55ad28d36cef0f23fe1619affea69845c58bdfaccfe6c349920',
     'bf0c2913ada5bfbd791e8e8921c6955ba7d43378ea851d2e953e66522e779271',
     '16305a27aae3f912e2c31a4828c3a3fb075ccc9115aea51232e62774f647dada',
     '358d3b943d9a1e434ae3cd853ec01f47f5f7f996605b19be15be9ce67fb4b463',
@@ -426,6 +429,187 @@ def sync_directory(path):
         try: os.fsync(fd)
         finally: os.close(fd)
 
+def repeat_stop(message):
+    raise CheckError('storage_permissions', message, 'repeat_bans.json')
+
+def check_repeat_bytes(body):
+    # Standalone installer: validate the same format as BanEscalationStore without executing plugin code.
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs): raise ValueError()
+        return result
+    def integer(v, low, high):
+        return type(v) is int and low <= v <= high
+    try:
+        data = json.loads(body.decode('utf-8'), object_pairs_hook=unique)
+        if (type(data) is not dict or set(data) != {'version','revision','bans'} or type(data['version']) is not int
+                or data['version'] != 1 or not re.fullmatch('[0-9a-f]{32}', data['revision'])
+                or type(data['bans']) is not list or len(data['bans']) > 4096): raise ValueError()
+        seen = set()
+        for r in data['bans']:
+            if type(r) is not dict or set(r) != {
+                    'site','ip','started_at','expires_at','duration','trigger_count','window_seconds','threshold','reason','path'}:
+                raise ValueError()
+            if (not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]{0,252}', r['site']) or '..' in r['site']
+                    or type(r['ip']) is not str or '%' in r['ip'] or str(ipaddress.ip_address(r['ip'])) != r['ip']
+                    or (r['site'],r['ip']) in seen or not integer(r['started_at'],1,9007199254740991)
+                    or not integer(r['expires_at'],1,9007199254740991) or not integer(r['duration'],60,31536000)
+                    or r['expires_at']-r['started_at'] != r['duration'] or not integer(r['threshold'],2,1000)
+                    or not integer(r['trigger_count'],r['threshold'],1000) or not integer(r['window_seconds'],60,604800)
+                    or r['reason'] not in ('cc','404_flood','registration_abuse_verify','registration_abuse_register','endpoint_limit','scan_abuse')
+                    or not r['path'].startswith('/') or len(r['path'].encode('utf-8')) > 512
+                    or any(ord(c)<32 or 127<=ord(c)<=159 or c in '?#\\' for c in r['path'])): raise ValueError()
+            seen.add((r['site'],r['ip']))
+    except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
+        repeat_stop('重复封禁快照无效；保留原文件，未重新初始化')
+
+def prepare_repeat_storage(runtime, backup, uid, gid, loaded):
+    directory = runtime / '.repeat-bans'
+    target, lockfile = directory / 'repeat_bans.json', directory / '.repeat-bans.lock'
+    legacy, old_lock = runtime / 'repeat_bans.json', runtime / '.repeat-bans.lock'
+    marker = runtime / '.gpt-firewall-repeat-storage-v1'
+    # The source fingerprint is checked at preflight. Identify its storage layout separately.
+    engine = (runtime / 'init.lua').read_bytes()
+    current_engine = (engine == (plugin / 'init.lua').read_bytes() or
+                      all(("cpath .. '.repeat-bans/" + name + "'").encode() in engine
+                          for name in ('repeat_bans.json', '.repeat-bans.lock')))
+    present = os.path.lexists
+    guarded = os.name == 'posix'
+    stopped = False
+
+    def metadata(info, perm):
+        if guarded and (info.st_uid != uid or info.st_gid != gid or stat.S_IMODE(info.st_mode) != perm):
+            repeat_stop('重复封禁存储权限或属主异常，未自动改权')
+    def identity(info):
+        return info.st_dev, info.st_ino
+    def opened(stack, path, write=False, managed=False):
+        flags = os.O_RDWR if write else os.O_RDONLY
+        fd = os.open(str(path), flags | getattr(os,'O_BINARY',0) | getattr(os,'O_NONBLOCK',0) | getattr(os,'O_NOFOLLOW',0))
+        stack.callback(os.close, fd)
+        info, named = os.fstat(fd), path.lstat()
+        if (not stat.S_ISREG(named.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                or identity(info) != identity(named)):
+            repeat_stop('重复封禁文件或锁不是独占普通文件')
+        if managed: metadata(info, 0o600)
+        if write:
+            try:
+                if guarded:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                else:
+                    import msvcrt
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except OSError:
+                repeat_stop('重复封禁锁正在使用；稍后重新检查')
+        return fd
+    def snapshot(stack, path, managed=False):
+        fd = opened(stack, path, managed=managed)
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            body = stream.read(1048577)
+        if len(body) > 1048576: repeat_stop('重复封禁快照超过容量上限')
+        check_repeat_bytes(body)
+        return body
+    def private_file(path, body, worker=False):
+        fd = os.open(str(path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os,'O_BINARY',0), 0o600)
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(body)
+            stream.flush()
+            if guarded:
+                if worker: os.fchown(stream.fileno(), uid, gid)
+                os.fchmod(stream.fileno(), 0o600)
+            os.fsync(stream.fileno())
+    def check_old_workers():
+        # A non-root worker without capabilities cannot replace names in a root-owned 0755 directory.
+        protected = guarded and uid != 0
+        if protected:
+            for part in (runtime,) + tuple(runtime.parents):
+                if root and part == Path(root): break
+                info = part.lstat()
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                    protected = False
+                    break
+        proc = mapped('/proc')
+        if not root and not proc.is_dir(): repeat_stop('不能核验旧工作进程，请在可核验的维护环境迁移')
+        workers = masters = 0
+        uncertain = False
+        if proc.is_dir():
+            for entry in proc.iterdir():
+                if not entry.name.isdigit(): continue
+                try:
+                    with (entry/'cmdline').open('rb') as stream: title = stream.read(128)
+                    if title.startswith(b'nginx: master process'):
+                        masters += 1
+                        continue
+                    if not title.startswith(b'nginx: worker process'):
+                        if (entry/'comm').read_bytes().strip() == b'nginx':
+                            uncertain = True
+                        continue
+                    workers += 1
+                    if protected:
+                        status = (entry/'status').read_bytes()
+                        uids = re.search(rb'(?m)^Uid:\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)', status)
+                        caps = re.search(rb'(?m)^CapEff:[ \t]*([0-9A-Fa-f]+)$', status)
+                        if not uids or 0 in map(int,uids.groups()) or not caps or int(caps.group(1),16):
+                            protected = False
+                except (FileNotFoundError, ProcessLookupError):
+                    if entry.exists(): repeat_stop('旧工作进程身份不能核验，未迁移')
+        if not (masters or workers or uncertain) and (proc/'1/comm').is_file():
+            return True
+        if (loaded or workers or masters or uncertain) and not (protected and workers and not uncertain):
+            repeat_stop('不能排除旧工作进程继续写入重复封禁。请在维护窗口确认旧进程已退出后再升级，不要开放程序目录写权限')
+        return False
+
+    def legacy_body(stack):
+        nonlocal stopped
+        sites = load(runtime/'site.json',dict)
+        if (present(legacy) or present(old_lock) or b'function repeat_ban_event(' in engine
+                or any(type(v) is dict and type(v.get('repeat_ban_policy')) is dict and
+                       v['repeat_ban_policy'].get('enabled') is True for v in sites.values())):
+            stopped = check_old_workers()
+        if present(old_lock): opened(stack, old_lock, write=True)
+        return snapshot(stack,legacy) if present(legacy) else (
+            b'{"version":1,"revision":"' + b'0'*32 + b'","bans":[]}')
+
+    with ExitStack() as stack:
+        has_dir, has_marker = present(directory), present(marker)
+        if has_marker:
+            fd = opened(stack, marker)
+            info = os.fstat(fd)
+            if guarded and (info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600):
+                repeat_stop('重复封禁迁移标记属主或权限异常，未改写')
+            if os.read(fd,128) != b'repeat-storage-v1\n': repeat_stop('重复封禁迁移标记异常，需人工核对')
+        if has_dir:
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or not present(target) or not present(lockfile):
+                repeat_stop('重复封禁专用目录不完整；未用旧数据或空数据覆盖')
+            metadata(info,0o700)
+            opened(stack,lockfile,write=True,managed=True)
+            body = snapshot(stack,target,True)
+            if not current_engine and body != legacy_body(stack):
+                repeat_stop('旧运行代码与新版长封禁快照不一致，请先人工核对；未选择或改写任何一份')
+            private_file(backup/'repeat_bans.json',body)
+            if not has_marker: private_file(marker,b'repeat-storage-v1\n')
+            sync_directory(runtime)
+            return stopped
+        if has_marker or current_engine:
+            repeat_stop('已安装的重复封禁目录缺失；请从独立备份恢复，不回读旧快照')
+        body = legacy_body(stack)
+        private_file(backup/'repeat_bans.json',body)
+        staging = Path(tempfile.mkdtemp(prefix='repeat-state-',dir=str(backup)))
+        private_file(staging/target.name,body,True)
+        private_file(staging/lockfile.name,b'',True)
+        if guarded:
+            os.chown(str(staging),uid,gid)
+            os.chmod(str(staging),0o700)
+        sync_directory(staging)
+        if present(directory): repeat_stop('重复封禁数据目录在安装中发生变化，未覆盖')
+        os.rename(str(staging),str(directory))
+        sync_directory(runtime)
+        sync_directory(backup)
+        private_file(marker,b'repeat-storage-v1\n')
+        sync_directory(runtime)
+        return stopped
+
 def migration_identity(path):
     if path.is_symlink():
         raise CheckError('migration_conflict', '迁移文件变为符号链接，未覆盖', path.name)
@@ -510,7 +694,8 @@ try:
         owner()
         runtime = mapped('/www/server/free_waf')
         backup = Path(args[0])
-        rows = directives(sys.stdin.read())
+        config_dump = sys.stdin.read()
+        rows = directives(config_dump)
         users = [row for row in rows if row and row[0] == 'user']
         if len(users) > 1 or not users and not root:
             raise CheckError('storage_permissions', '无法唯一确认 Nginx 工作进程身份，未准备运行存储', 'runtime_directory')
@@ -524,6 +709,10 @@ try:
                 raise CheckError('storage_permissions', '不为 root 工作进程准备存储', 'runtime_directory')
         else:
             uid, gid = getattr(os, 'geteuid', lambda: 0)(), getattr(os, 'getegid', lambda: 0)()
+        try:
+            nginx_stopped = prepare_repeat_storage(runtime,backup,uid,gid,active(config_dump))
+        except OSError:
+            repeat_stop('无法安全读取或准备重复封禁存储，请核查数据和锁；未重建')
         def regular(path):
             for part in (path, *path.parents):
                 if part.is_symlink():
@@ -630,6 +819,8 @@ try:
         finally:
             for descriptor in descriptors:
                 os.close(descriptor)
+        if nginx_stopped:
+            print('nginx_stopped')
     elif mode == 'migrate_domestic':
         owner()
         if os.environ.get('GPT_FIREWALL_SOURCE_PROFILE') == DOMESTIC_PROFILE:
@@ -743,7 +934,7 @@ try:
         target = plugin / 'install-status.json'
         if target.is_symlink():
             raise ValueError('安装状态文件路径不安全')
-        data = dict(product='aapanel GPT Firewall', version='0.1.15', plugin_name='free_waf',
+        data = dict(product='aapanel GPT Firewall', version='0.1.16', plugin_name='free_waf',
                     status=outcome, operation=operation, stage=stage, message=message,
                     task_id=identity['task_id'],
                     runtime_write=json.loads(os.environ.get('GPT_FIREWALL_RUNTIME_WRITE') or 'null'),
@@ -793,8 +984,8 @@ try:
                          'website_statistics.py', 'update_service.py', 'index.html', 'info.json', 'rule.json'):
                 file(plugin / name)
             info = load(plugin / 'info.json', dict)
-            if info.get('name') != 'free_waf' or info.get('versions') != '0.1.15':
-                raise CheckError('package_identity', '需要内部标识为 free_waf、版本为 0.1.15 的兼容升级包', 'info.json')
+            if info.get('name') != 'free_waf' or info.get('versions') != '0.1.16':
+                raise CheckError('package_identity', '需要内部标识为 free_waf、版本为 0.1.16 的兼容升级包', 'info.json')
             load(plugin / 'rule.json', list)
             for name in ('init.lua', 'waf.lua', 'drop_ip.log'):
                 path = runtime / name
@@ -995,6 +1186,8 @@ helper migrate_domestic "$backup" || fail '国内版数据迁移失败；将按�
 stage=storage_preparation
 diagnostic=$(printf '%s\n' "$dump" | helper prepare_storage "$backup") || fail '无法安全准备运行存储，未替换运行代码；请核查本次备份。' "$diagnostic"
 unset dump
+nginx_stopped=false
+if [[ $diagnostic == nginx_stopped ]]; then loaded=false; nginx_stopped=true; fi
 diagnostic=
 if cmp -s "$plugin/init.lua" "$runtime/init.lua"; then
     stage=complete
@@ -1022,6 +1215,8 @@ message='离线兼容升级完成；已更新运行 init.lua 并准备专用统�
 if [[ $GPT_FIREWALL_SOURCE_PROFILE == bt-free-waf-8.4 ]]; then
     message='国内第三方 8.4 兼容升级完成；仅补齐已核验的缺失字段、域名别名及 CDN 取值方向，保留无歧义的规则例外；原配置与规则已独立备份，检测行为差异请查看安装状态中的兼容提示。'
 fi
-if [[ $loaded == false ]]; then
+if [[ $nginx_stopped == true ]]; then
+    message+=' 维护期间未发现运行中的 Nginx；保留原接入配置，未启动或重载服务。恢复服务后请核验 Lua 执行状态。'
+elif [[ $loaded == false ]]; then
     message+=' 防护保持未启用，未创建接入配置、未重载 Nginx；新的 Lua 尚未经活动 Nginx 执行验证。'
 fi

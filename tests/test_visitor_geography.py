@@ -169,7 +169,7 @@ class VisitorGeographyTest(unittest.TestCase):
         geo = self.report()['geography']
         self.assertEqual((geo['located']['clients'], geo['unlocated']['clients'], geo['private']['clients']), (2, 2, 1))
         self.assertTrue(geo['lookup_complete'])
-        self.assertNotIn('10.1.1.1', [call.args[0] for call in self.reader.get.call_args_list])
+        self.assertNotIn('10.1.1.1', [args[0] for args, _ in self.reader.get.call_args_list])
 
     def test_country_and_city_groups_keep_parent_identity_and_unknown_city(self):
         self.records['9.9.9.9'] = {'country': {'en_short_code': 'AU', 'country': '澳大利亚', 'province': '广东', 'city': '广州'}}

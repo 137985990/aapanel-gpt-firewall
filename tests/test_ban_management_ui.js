@@ -16,9 +16,10 @@ const history = (extra = {}) => ({status: true, p: 1, limit: 20, view: 'grouped'
     last_time: 1792627200, duration: 60, group_id: 'fixture-group'}], ...extra});
 function open() { const h = harness(); h.navigate('history'); return h; }
 function ready() { const h = open(); h.of('get_active_bans').at(-1).resolve(current()); return h; }
+const draft = {status:true, config_revision:revision, sites:[site]};
 function quickReady(h, selected = site) {
   h.waf.open_quick_ban(ip, selected);
-  h.of('get_active_bans').at(-1).resolve(current());
+  h.of('get_quick_ban_context').at(-1).resolve(draft);
 }
 
 test('broad queries omit blank site while exact empty-site detail keeps it', () => {
@@ -33,15 +34,15 @@ test('broad queries omit blank site while exact empty-site detail keeps it', () 
 test('quick ban requires a fresh preflight and freezes its revision before confirmation', () => {
   const h = ready(); h.waf.open_quick_ban(ip,site);
   h.fire('#ban-quick-submit'); assert.equal(h.confirms.length,0);
-  const preflight = h.of('get_active_bans').at(-1); preflight.resolve(current());
+  const preflight = h.of('get_quick_ban_context').at(-1); preflight.resolve(draft);
   h.fire('#ban-quick-submit'); assert.equal(h.confirms.length,1);
-  preflight.options.success(current({config_revision:'b'.repeat(64)}));
+  preflight.options.success({...draft,config_revision:'b'.repeat(64)});
   h.confirms.at(-1).yes(1);
   assert.equal(h.of('add_quick_ban').at(-1).options.data.config_revision, revision);
 });
 test('failed revision preflight disables quick writes including the reports shortcut', () => {
   const h = harness(); h.navigate('reports'); h.waf.open_quick_ban(ip,site);
-  h.of('get_active_bans').at(-1).reject(); h.fire('#ban-quick-submit');
+  h.of('get_quick_ban_context').at(-1).reject(); h.fire('#ban-quick-submit');
   assert.equal(h.confirms.length,0); assert.equal(h.of('add_quick_ban').length,0);
   assert.match(h.$('#ban-dialog-status').text(),/配置|核验/);
 });
@@ -54,10 +55,12 @@ test('quick-ban preview uses an integer expiry timestamp', () => {
 test('dashboard count uses unified current state and legacy responses cannot overwrite it', () => {
   const h = harness();
   h.of('get_overview_report').at(-1).resolve({summary:{active_bans:99}});
+  h.tick(0);
   const req = h.of('get_active_bans').at(-1); assert.ok(req);
   assert.equal(req.options.data.limit,10); req.resolve(current());
   assert.equal(h.$('#overview_active_bans').text(),'1');
   h.waf.render_overview_report(); h.of('get_overview_report').at(-1).resolve({summary:{active_bans:99}});
+  h.tick(0);
   h.of('get_active_bans').at(-1).reject();
   assert.equal(h.$('#overview_active_bans').text(),'--');
   assert.match(h.$('#overview_bans_status').text(),/未知/);
@@ -67,6 +70,7 @@ test('overview never treats legacy runtime-only flags as confirmed bans', () => 
   h.of('get_overview_report').at(-1).resolve({summary:{}, blocked_ips:[
     {ip, active:true, count_24h:0, total_count:0, last_time:'', reason:'运行中'},
   ]});
+  h.tick(0);
   h.of('get_active_bans').at(-1).resolve(current({rows:[],total:0,
     summary:{active_ips:0,active_entries:0,inactive_entries:0,unknown_entries:3},coverage:{partial:true}}));
   assert.equal(h.$('#overview_active_bans').text(),'0');
@@ -78,12 +82,14 @@ test('overview rows and count share the verified response, keeping history expli
   h.of('get_overview_report').at(-1).resolve({summary:{},blocked_ips:[
     {ip,active:true,total_count:3,count_24h:3,location:'示例地区',reason:'cc'},
   ]});
+  h.tick(0);
   h.of('get_active_bans').at(-1).resolve(current({rows:[],total:0,
     summary:{active_ips:0,active_entries:0,inactive_entries:0,unknown_entries:0}}));
   assert.match(h.$('#overview_blocked_ip_table').html(),/历史记录/);
   assert.doesNotMatch(h.$('#overview_blocked_ip_table').html(),/封禁中|已过期/);
   h.waf.render_overview_report();
   h.of('get_overview_report').at(-1).resolve({summary:{},blocked_ips:[]});
+  h.tick(0);
   h.of('get_active_bans').at(-1).resolve(current());
   assert.match(h.$('#overview_blocked_ip_table').html(),/203\.0\.113\.40/);
   assert.match(h.$('#overview_blocked_ip_table').html(),/封禁中/);
@@ -91,6 +97,7 @@ test('overview rows and count share the verified response, keeping history expli
 });
 test('a failed or pending overview recheck clears old confirmed-state labels', () => {
   const h = harness(); h.of('get_overview_report').at(-1).resolve({summary:{}});
+  h.tick(0);
   h.of('get_active_bans').at(-1).resolve(current());
   h.waf.render_current_ban_badge('overview');
   assert.doesNotMatch(h.$('#overview_blocked_ip_table').html(),/封禁中/);
@@ -100,6 +107,7 @@ test('a failed or pending overview recheck clears old confirmed-state labels', (
 });
 test('overview refresh invalidates the preceding pending enforcement snapshot immediately', () => {
   const h = harness(); h.of('get_overview_report').at(-1).resolve({summary:{}});
+  h.tick(0);
   const old = h.of('get_active_bans').at(-1);
   h.waf.render_overview_report();
   old.options.success(current());
@@ -108,6 +116,7 @@ test('overview refresh invalidates the preceding pending enforcement snapshot im
 });
 test('overview history stays explicitly historical during recheck and failure', () => {
   const h = harness(); h.of('get_overview_report').at(-1).resolve({summary:{},blocked_ips:[{ip,total_count:3,reason:'cc'}]});
+  h.tick(0);
   h.of('get_active_bans').at(-1).resolve(current({rows:[],summary:{active_ips:0,unknown_entries:0}}));
   h.waf.render_current_ban_badge('overview');
   assert.match(h.$('#overview_blocked_ip_table').html(),/历史记录/);

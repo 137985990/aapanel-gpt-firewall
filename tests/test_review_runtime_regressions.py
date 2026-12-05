@@ -24,10 +24,10 @@ from report_store import BackgroundReports, REPORT_STORE_VERSION, fcntl
 def real_runtime_lua(directory):
     from tests.test_lua_state_regressions import lua_string
     source = (ROOT / 'init.lua').read_text(encoding='utf-8')
-    names = ('runtime_file_stat', 'runtime_lock_metadata', 'repeat_ban_lock', 'repeat_ban_unlock',
+    names = ('runtime_file_stat', 'runtime_lock_metadata', 'repeat_ban_ffi', 'repeat_ban_lock', 'repeat_ban_unlock',
              'read_file', 'read_file_body', 'runtime_atomic_write', 'with_ip_black_lock', 'add_ip_black_exact')
-    chunks = [match.group() for name in names
-              if (match := re.search(r'^function ' + name + r'\(.*?^end', source, re.M | re.S))]
+    matches = (re.search(r'^function ' + name + r'\(.*?^end', source, re.M | re.S) for name in names)
+    chunks = [match.group() for match in matches if match]
     return '\n'.join((
         'local cpath=' + lua_string(str(directory) + '/'), 'local jpath=cpath',
         "local json=require 'cjson'; local repeat_ban_cache={}",
@@ -58,9 +58,18 @@ class RuntimePermissionsReviewTest(unittest.TestCase):
 
     def run_lua(self, directory, tail, identity=None):
         kwargs = {}
+        command = [self.lua, '-']
         if identity:
-            kwargs.update(user=identity.pw_uid, group=identity.pw_gid, extra_groups=[identity.pw_gid])
-        return subprocess.run([self.lua, '-'], input=real_runtime_lua(directory) + '\n' + tail,
+            if sys.version_info >= (3, 9):
+                kwargs.update(user=identity.pw_uid, group=identity.pw_gid, extra_groups=[identity.pw_gid])
+            else:
+                # Drop all three identities without preexec_fn in the threaded runner.
+                setpriv = shutil.which('setpriv')
+                if not setpriv:
+                    self.skipTest('requires setpriv to run the worker identity with Python < 3.9')
+                command = [setpriv, '--reuid', str(identity.pw_uid), '--regid', str(identity.pw_gid),
+                           '--groups', str(identity.pw_gid), '--'] + command
+        return subprocess.run(command, input=real_runtime_lua(directory) + '\n' + tail,
                               text=True, capture_output=True, timeout=5, **kwargs)
 
     def test_root_created_lock_retains_group_writers_and_inode(self):
