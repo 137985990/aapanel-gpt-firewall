@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import stat
 import sys
@@ -23,6 +24,150 @@ def fixture(kind):
         yield case
     finally:
         case.doCleanups()
+
+
+def process_tree(t, uid, helpers=()):
+    proc = t.root / 'proc'
+    def process(pid, title, owner, parent):
+        path = proc / str(pid)
+        t.write(path / 'cmdline', 'nginx: ' + title + '\0')
+        t.write(path / 'comm', 'nginx\n')
+        t.write(path / 'status', 'PPid:\t%d\nUid:\t%d\t%d\t%d\t%d\nCapEff:\t00000000\nCapPrm:\t00000000\n'
+                % ((parent,) + (owner,) * 4))
+        (path / 'exe').symlink_to(t.nginx)
+        (path / 'root').symlink_to(t.root, target_is_directory=True)
+    process(208, 'master process', 0, 1)
+    process(209, 'worker process', uid, 208)
+    for pid, title in enumerate(helpers, 210):
+        process(pid, title, uid, 208)
+    return proc
+
+
+@unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid() == 0, 'requires isolated Linux ownership')
+class RepeatMigrationGuards(unittest.TestCase):
+    def setUp(self):
+        import pwd
+        self.t = offline.OfflineInstallerTest()
+        self.addCleanup(self.t.doCleanups)
+        self.t.setUp()
+        self.uid = pwd.getpwnam('nobody').pw_uid
+        self.other = self.uid - 1
+        self.t.root.chmod(0o755)
+        dump = self.t.root / 'nginx-dump.txt'
+        self.t.write(dump, 'user nobody;\n' + dump.read_text())
+        self.legacy = self.t.runtime / 'repeat_bans.json'
+        self.body = offline.repeat_snapshot()
+        self.legacy.write_bytes(self.body)
+        self.proc = process_tree(self.t, self.uid, ('cache manager process', 'cache loader process'))
+
+    def install(self, accepted):
+        result = self.t.run_installer()
+        self.assertEqual(result.returncode == 0, accepted, result.stdout + result.stderr)
+        self.assertEqual(self.legacy.read_bytes(), self.body)
+        self.assertEqual(any('-s reload' in call for call in self.t.calls()), accepted)
+        target = self.t.runtime / offline.REPEAT_JSON
+        if accepted:
+            self.assertEqual(target.read_bytes(), self.body)
+            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o600)
+        else:
+            self.assertEqual(self.t.status()['diagnostic_resource'], 'repeat_bans.json')
+            self.assertFalse(target.parent.exists())
+            self.assertEqual((self.t.runtime / 'init.lua').read_text(), offline.OLD_LUA)
+
+    def no_helpers(self):
+        import shutil
+        for pid in (210, 211):
+            shutil.rmtree(str(self.proc / str(pid)))
+
+    def test_verified_cache_helpers_do_not_block_migration(self):
+        self.install(True)
+
+    def test_other_owner_of_filesystem_root_with_verified_helpers(self):
+        os.chown(self.t.root, self.other, self.other)
+        self.install(True)
+
+    def test_other_owner_of_filesystem_root_alone(self):
+        self.no_helpers()
+        os.chown(self.t.root, self.other, self.other)
+        self.install(True)
+
+    def test_worker_owns_filesystem_root_even_read_only(self):
+        self.no_helpers()
+        os.chown(self.t.root, self.uid, self.uid)
+        self.t.root.chmod(0o555)
+        self.install(False)
+
+    def test_effectively_unprivileged_worker_with_permitted_capabilities(self):
+        self.no_helpers()
+        path = self.proc / '209/status'
+        self.t.write(path, path.read_text().replace('CapPrm:\t00000000', 'CapPrm:\t00000002'))
+        self.install(False)
+
+    def test_privileged_cache_helper_is_not_ignored(self):
+        path = self.proc / '210/status'
+        self.t.write(path, path.read_text().replace('CapEff:\t00000000', 'CapEff:\t00000002'))
+        self.install(False)
+
+    def test_cache_helper_must_have_a_verified_master(self):
+        path = self.proc / '210/status'
+        self.t.write(path, path.read_text().replace('PPid:\t208', 'PPid:\t209'))
+        self.install(False)
+
+    def test_cache_helper_executable_must_match_master(self):
+        path = self.proc / '210/exe'
+        path.unlink()
+        path.symlink_to(self.t.conf)
+        self.install(False)
+
+    def test_unknown_helper_suffix_is_not_an_accepted_role(self):
+        self.t.write(self.proc / '210/cmdline', 'nginx: cache manager process unexpected\0')
+        self.install(False)
+
+    def test_unverified_filesystem_view_is_not_a_safe_worker(self):
+        self.no_helpers()
+        path = self.proc / '209/root'
+        path.unlink()
+        path.symlink_to(self.t.runtime.parent, target_is_directory=True)
+        self.install(False)
+
+    def test_unknown_panel_process_is_not_treated_as_a_stopped_server(self):
+        path = self.proc / '212'
+        self.t.write(path / 'cmdline', 'unknown process title\0')
+        self.t.write(path / 'comm', 'nginx\n')
+        self.install(False)
+
+    def test_workers_of_another_binary_do_not_prove_the_panel_is_running(self):
+        self.no_helpers()
+        for pid in (208, 209):
+            exe = self.proc / str(pid) / 'exe'
+            exe.unlink()
+            exe.symlink_to(self.t.conf)
+        self.install(False)
+
+    def test_second_instance_has_to_pass_its_own_worker_checks(self):
+        for pid, original in ((308, 208), (309, 209)):
+            directory = self.proc / str(pid)
+            old = self.proc / str(original)
+            for name in ('comm', 'cmdline', 'status'):
+                text = (old / name).read_text().replace('PPid:\t208', 'PPid:\t308')
+                self.t.write(directory / name, text)
+            (directory / 'exe').symlink_to(self.t.conf)
+            (directory / 'root').symlink_to(self.t.root)
+        self.install(True)
+
+    def test_helper_only_does_not_establish_a_running_worker(self):
+        import shutil
+        shutil.rmtree(str(self.proc / '209'))
+        self.install(False)
+
+    def test_runtime_ancestor_may_not_be_owned_by_another_user(self):
+        os.chown(self.t.runtime.parent, self.other, self.other)
+        self.install(False)
+
+    def test_group_writable_filesystem_root_remains_blocked(self):
+        self.no_helpers()
+        self.t.root.chmod(0o775)
+        self.install(False)
 
 
 class InstallerReviewRegressions(unittest.TestCase):
@@ -210,8 +355,8 @@ exec(source)
                           'os.setuid(int(sys.argv[1])); print(open("/proc/self/status").read())')
             status = subprocess.check_output([sys.executable, '-B', '-c', get_status,
                                               str(account.pw_uid), str(account.pw_gid)], text=True)
-            t.write(t.root / 'proc/208/cmdline', 'nginx: master process\0')
-            t.write(t.root / 'proc/209/cmdline', 'nginx: worker process\0')
+            process_tree(t, account.pw_uid)
+            status = re.sub(r'(?m)^PPid:.*$', 'PPid:\t208', status)
             t.write(t.root / 'proc/209/status', status)
             (t.runtime / 'repeat_bans.json').write_bytes(offline.repeat_snapshot())
             result = t.run_installer()
@@ -455,24 +600,24 @@ exec(source)
                 'install.sh': (t.plugin / 'install.sh').read_bytes(),
                 'init.lua': offline.NEW_LUA.encode(),
                 'ban_store.py': (t.plugin / 'ban_store.py').read_bytes(),
-                'info.json': b'{"name":"free_waf","versions":"0.1.16"}',
+                'info.json': b'{"name":"free_waf","versions":"0.1.17"}',
             })
             package.payload = payload
             package.configure_release()
-            release = json.loads(json.dumps(package.release).replace('0.1.1', '0.1.16'))
-            asset = online.ASSET.replace('0.1.1', '0.1.16')
+            release = json.loads(json.dumps(package.release).replace('0.1.1', '0.1.17'))
+            asset = online.ASSET.replace('0.1.1', '0.1.17')
             checksums = (hashlib.sha256(payload).hexdigest() + '  ' + asset + '\n').encode()
             release['assets'][1]['size'] = len(checksums)
-            download = updater.DOWNLOAD_URL + 'v0.1.16/'
+            download = updater.DOWNLOAD_URL + 'v0.1.17/'
             responses = {
                 updater.API_URL + '?per_page=100': json.dumps([release]).encode(),
-                updater.API_URL + '/tags/v0.1.16': json.dumps(release).encode(),
+                updater.API_URL + '/tags/v0.1.17': json.dumps(release).encode(),
                 download + asset: payload, download + 'SHA256SUMS': checksums,
             }
         t.write_json(t.plugin / 'info.json', {'name': 'free_waf', 'versions': '0.1.7'})
         service = updater.UpdateService(t.plugin, test_mode=True,
             transport=lambda url, **kwargs: responses[url], spawn=lambda *a, **k: mock.Mock(pid=123456))
-        started = service.start('v0.1.16')
+        started = service.start('v0.1.17')
         self.assertTrue(started['status'], started)
         return service, started['job_id']
 

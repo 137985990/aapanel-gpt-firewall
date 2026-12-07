@@ -231,6 +231,7 @@ def fingerprint(path):
 DOMESTIC_LUA_SHA256 = 'ad3c6b78342859fd9f5fa93a50d4cda2176a16ae832580ffe9c3819a47d4e873'
 DOMESTIC_PROFILE = 'bt-free-waf-8.4'
 KNOWN_COMMUNITY_LUA_SHA256 = frozenset({
+    'fd7e9738c0f5067bbe8c4ecf95cb0689bbb2f3c7bbfd9bd65aa6d446b8242ab6',
     '18b2fa4fb466c55ad28d36cef0f23fe1619affea69845c58bdfaccfe6c349920',
     'bf0c2913ada5bfbd791e8e8921c6955ba7d43378ea851d2e953e66522e779271',
     '16305a27aae3f912e2c31a4828c3a3fb075ccc9115aea51232e62774f647dada',
@@ -519,43 +520,67 @@ def prepare_repeat_storage(runtime, backup, uid, gid, loaded):
                 os.fchmod(stream.fileno(), 0o600)
             os.fsync(stream.fileno())
     def check_old_workers():
-        # A non-root worker without capabilities cannot replace names in a root-owned 0755 directory.
+        # Only the filesystem root may have a different owner. Its owner must not be
+        # the configured worker or any observed worker/helper (even mode 0555 can be changed by its owner).
+        anchor = mapped('/')
+        owners = {0}
         protected = guarded and uid != 0
         if protected:
             for part in (runtime,) + tuple(runtime.parents):
-                if root and part == Path(root): break
                 info = part.lstat()
-                if not stat.S_ISDIR(info.st_mode) or info.st_uid != 0 or info.st_mode & 0o022:
+                if (not stat.S_ISDIR(info.st_mode) or info.st_mode & 0o022
+                        or (part != anchor and info.st_uid != 0) or info.st_uid == uid):
                     protected = False
                     break
+                owners.add(info.st_uid)
+                if part == anchor: break
         proc = mapped('/proc')
         if not root and not proc.is_dir(): repeat_stop('不能核验旧工作进程，请在可核验的维护环境迁移')
-        workers = masters = 0
+        masters, children = {}, []
+        workers = 0
         uncertain = False
+        worker_roles = (b'nginx: worker process', b'nginx: worker process is shutting down')
+        cache_roles = (b'nginx: cache manager process', b'nginx: cache loader process')
         if proc.is_dir():
             for entry in proc.iterdir():
                 if not entry.name.isdigit(): continue
                 try:
                     with (entry/'cmdline').open('rb') as stream: title = stream.read(128)
-                    if title.startswith(b'nginx: master process'):
-                        masters += 1
+                    role = title.split(b'\0', 1)[0].rstrip(b' ')
+                    if role == b'nginx: master process' or role.startswith(b'nginx: master process '):
+                        masters[int(entry.name)] = identity((entry/'exe').stat())
                         continue
-                    if not title.startswith(b'nginx: worker process'):
-                        if (entry/'comm').read_bytes().strip() == b'nginx':
+                    if role not in worker_roles + cache_roles:
+                        if role.startswith(b'nginx:') or (entry/'comm').read_bytes().strip() == b'nginx':
                             uncertain = True
                         continue
-                    workers += 1
-                    if protected:
-                        status = (entry/'status').read_bytes()
-                        uids = re.search(rb'(?m)^Uid:\s*(\d+)\s+(\d+)\s+(\d+)\s+(\d+)', status)
-                        caps = re.search(rb'(?m)^CapEff:[ \t]*([0-9A-Fa-f]+)$', status)
-                        if not uids or 0 in map(int,uids.groups()) or not caps or int(caps.group(1),16):
-                            protected = False
+                    status = (entry/'status').read_bytes()
+                    ppid = re.search(rb'(?m)^PPid:[ \t]*(\d+)$', status)
+                    uids = re.search(rb'(?m)^Uid:[ \t]*(\d+)[ \t]+(\d+)[ \t]+(\d+)[ \t]+(\d+)$', status)
+                    caps = [re.search(rb'(?m)^' + key + rb':[ \t]*([0-9A-Fa-f]+)$', status)
+                            for key in (b'CapEff', b'CapPrm')]
+                    if (not ppid or not uids or owners.intersection(map(int, uids.groups()))
+                            or any(not cap or int(cap.group(1),16) for cap in caps)
+                            or not (entry/'root').samefile(anchor)
+                            or not (entry/'root/www/server/free_waf').samefile(runtime)):
+                        uncertain = True
+                    else:
+                        children.append((int(ppid.group(1)), identity((entry/'exe').stat()), role in worker_roles))
                 except (FileNotFoundError, ProcessLookupError):
                     if entry.exists(): repeat_stop('旧工作进程身份不能核验，未迁移')
-        if not (masters or workers or uncertain) and (proc/'1/comm').is_file():
+        if not (masters or children or uncertain) and (proc/'1/comm').is_file():
             return True
-        if (loaded or workers or masters or uncertain) and not (protected and workers and not uncertain):
+        if children:
+            panel_exe = identity(mapped('/www/server/nginx/sbin/nginx').stat())
+            paired = set()
+            for parent, exe, is_worker in children:
+                if masters.get(parent) != exe:
+                    uncertain = True
+                elif is_worker:
+                    paired.add(parent)
+                    workers += exe == panel_exe
+            if set(masters) != paired: uncertain = True
+        if (loaded or children or masters or uncertain) and not (protected and workers and not uncertain):
             repeat_stop('不能排除旧工作进程继续写入重复封禁。请在维护窗口确认旧进程已退出后再升级，不要开放程序目录写权限')
         return False
 
@@ -934,7 +959,7 @@ try:
         target = plugin / 'install-status.json'
         if target.is_symlink():
             raise ValueError('安装状态文件路径不安全')
-        data = dict(product='aapanel GPT Firewall', version='0.1.16', plugin_name='free_waf',
+        data = dict(product='aapanel GPT Firewall', version='0.1.17', plugin_name='free_waf',
                     status=outcome, operation=operation, stage=stage, message=message,
                     task_id=identity['task_id'],
                     runtime_write=json.loads(os.environ.get('GPT_FIREWALL_RUNTIME_WRITE') or 'null'),
@@ -984,8 +1009,8 @@ try:
                          'website_statistics.py', 'update_service.py', 'index.html', 'info.json', 'rule.json'):
                 file(plugin / name)
             info = load(plugin / 'info.json', dict)
-            if info.get('name') != 'free_waf' or info.get('versions') != '0.1.16':
-                raise CheckError('package_identity', '需要内部标识为 free_waf、版本为 0.1.16 的兼容升级包', 'info.json')
+            if info.get('name') != 'free_waf' or info.get('versions') != '0.1.17':
+                raise CheckError('package_identity', '需要内部标识为 free_waf、版本为 0.1.17 的兼容升级包', 'info.json')
             load(plugin / 'rule.json', list)
             for name in ('init.lua', 'waf.lua', 'drop_ip.log'):
                 path = runtime / name

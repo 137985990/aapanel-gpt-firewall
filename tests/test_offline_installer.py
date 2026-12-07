@@ -110,7 +110,8 @@ class PublishedSourceFingerprintTest(unittest.TestCase):
                 ('0.1.12', '358d3b943d9a1e434ae3cd853ec01f47f5f7f996605b19be15be9ce67fb4b463'),
                 ('0.1.13', '16305a27aae3f912e2c31a4828c3a3fb075ccc9115aea51232e62774f647dada'),
                 ('0.1.14', 'bf0c2913ada5bfbd791e8e8921c6955ba7d43378ea851d2e953e66522e779271'),
-                ('0.1.15', '18b2fa4fb466c55ad28d36cef0f23fe1619affea69845c58bdfaccfe6c349920')):
+                ('0.1.15', '18b2fa4fb466c55ad28d36cef0f23fe1619affea69845c58bdfaccfe6c349920'),
+                ('0.1.16', 'fd7e9738c0f5067bbe8c4ecf95cb0689bbb2f3c7bbfd9bd65aa6d446b8242ab6')):
             with self.subTest(version=version):
                 self.assertIn(digest, fingerprints)
 
@@ -172,7 +173,7 @@ class OfflineInstallerTest(unittest.TestCase):
             self.write(self.plugin / name, "# imported backend; prior version unavailable\n")
         shutil.copyfile(str(PLUGIN_SOURCE / 'ban_store.py'), str(self.plugin / 'ban_store.py'))
         self.write(self.plugin / "index.html", "<html>already imported UI</html>\n")
-        self.write_json(self.plugin / "info.json", {"name": "free_waf", "versions": "0.1.16"})
+        self.write_json(self.plugin / "info.json", {"name": "free_waf", "versions": "0.1.17"})
         self.write_json(self.plugin / "rule.json", ["scanner_signature"])
         self.write(self.runtime / "init.lua", OLD_LUA)
         self.write(self.runtime / "waf.lua", "run_btwaf()\n")
@@ -277,7 +278,7 @@ class OfflineInstallerTest(unittest.TestCase):
         self.assertEqual((self.plugin / "free_waf_main.py").read_bytes(), backend)
         status = self.status()
         self.assertEqual(status["status"], "success")
-        self.assertEqual(status["version"], "0.1.16")
+        self.assertEqual(status["version"], "0.1.17")
         self.assertEqual(status["plugin_name"], "free_waf")
         self.assertTrue(status["waf_active"])
         self.assertTrue(status["runtime_changed"])
@@ -526,7 +527,7 @@ class OfflineInstallerTest(unittest.TestCase):
                 self.assertFalse(self.calls())
 
     def test_wrong_package_identity_is_rejected(self):
-        self.write_json(self.plugin / "info.json", {"name": "gpt_firewall", "versions": "0.1.16"})
+        self.write_json(self.plugin / "info.json", {"name": "gpt_firewall", "versions": "0.1.17"})
         self.assert_failed_without_runtime_change(self.run_installer(), self.state_snapshot())
 
     def test_wrong_package_version_is_rejected(self):
