@@ -440,6 +440,10 @@ class BackendPolicyTest(unittest.TestCase):
             "runtime_bans_empty",
             "ip_black_empty",
             "url_white_api_compat",
+            "rule_permissions",
+            "sensitive_path_fingerprint",
+            "login_failure_policy",
+            "nginx_warnings",
         ]:
             with self.subTest(token=token):
                 self.assertIn(token, body)
@@ -458,6 +462,30 @@ class BackendPolicyTest(unittest.TestCase):
         ]:
             with self.subTest(unsafe=unsafe):
                 self.assertNotIn(unsafe, body)
+
+    def test_login_failure_policy_is_validated_and_default_disabled(self):
+        defaults = self._function_body("__get_login_failure_conf")
+        validator = self._function_body("__login_failure_policy")
+        getter = self._function_body("get_login_failure_policy")
+        saver = self._function_body("save_login_failure_policy")
+        self.assertIn("'enabled': False", defaults)
+        for body in (validator, getter, saver):
+            self.assertIn("login_failure_policy", body)
+            self.assertNotIn("example.com", body)
+            self.assertNotIn("192.0.2.1", body)
+        self.assertIn("ban_seconds", validator)
+        self.assertIn("status_codes", validator)
+        self.assertIn("failure_paths", validator)
+        self.assertIn("__update_request_is_post", saver)
+
+    def test_storage_preparation_separates_static_rules_from_runtime_data(self):
+        installer = (self.plugin_dir / "install.sh").read_text(encoding="utf-8", errors="replace")
+        self.assertIn("static_rule_files", installer)
+        self.assertIn("0o640", installer)
+        self.assertIn("runtime_writable_files", installer)
+        self.assertIn("0o660", installer)
+        self.assertIn("静态规则文件", installer)
+        self.assertIn("运行数据文件", installer)
 
     def test_official_feature_audit_is_read_only_and_tracks_main_features(self):
         body = self._function_body("get_official_feature_audit")

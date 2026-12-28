@@ -3,6 +3,7 @@
 const assert = require('node:assert/strict');
 const test = require('node:test');
 const { harness, html, report } = require('./test_statistics_v011');
+const currentVersion = require('../info.json').versions;
 
 function profiles(extra = {}) {
   return { schema_version: 1, request_count: 42, represented_requests: 37,
@@ -61,7 +62,7 @@ test('v0.1.12 keeps every page in the five approved groups', () => {
     assert.ok(h.$('#waf_scope_badge').text(), 'every page explains its scope');
   }
   assert.equal(h.requests.length, before);
-  assert.match(html, /data-version="0\.1\.17"/);
+  assert.ok(html.includes('data-version="' + currentVersion + '"'));
 });
 
 test('repair guidance uses the current navigation labels and keeps manual confirmation', () => {

@@ -80,7 +80,9 @@ class SustainedScanLuaTest(unittest.TestCase):
         ''')
         self.lua.globals().fixture_md5 = lambda s: hashlib.md5(s.encode()).hexdigest()
         source = SOURCE.read_text(encoding='utf-8')
-        for name in ('cc_state_key', 'scan_abuse_policy', 'scan_abuse_target', 'scan_abuse_event'):
+        for name in ('cc_state_key', 'scan_abuse_policy', 'scan_abuse_target',
+                     'scan_abuse_exceptions', 'scan_abuse_response_fingerprint',
+                     'scan_abuse_event'):
             found = re.search(r'(?m)^function ' + name + r'\(.*?\nend', source, re.S)
             self.assertIsNotNone(found, 'missing ' + name)
             self.lua.execute(found.group(0))

@@ -838,6 +838,28 @@ try:
                     lock_mode = 0o600 | (0o060 if mode_bits & 0o020 else 0) | (0o006 if mode_bits & 0o002 else 0)
                     os.fchown(descriptor, uid, gid)
                     os.fchmod(descriptor, lock_mode)
+                # 静态规则文件只保留受管读取权限；运行数据文件单独允许 Nginx 工作组写入。
+                static_rule_files = (
+                    'cn.json', 'scan_black.json', 'user_agent.json', 'user_agent_white.json',
+                    'header.json', 'cookie.json', 'args.json', 'post.json', 'url.json', 'head_white.json'
+                )
+                runtime_writable_files = (
+                    'ip_black.json', 'ip_white.json', 'url_white.json', 'url_black.json'
+                )
+                for name in static_rule_files:
+                    path = rule_directory / name
+                    if path.exists():
+                        body, info = regular(path)
+                        set_metadata(path, info, info.st_uid, info.st_gid, 0o640)
+                for name in runtime_writable_files:
+                    path = rule_directory / name
+                    if path.exists():
+                        body, info = regular(path)
+                        set_metadata(path, info, uid, gid, 0o660)
+                drop_path = runtime / 'drop_ip.log'
+                if drop_path.exists():
+                    drop_body, drop_info = regular(drop_path)
+                    set_metadata(drop_path, drop_info, uid, gid, 0o660)
             # Old workers may legitimately keep updating the legacy snapshot until reload.
             if regular(blacklist)[0] != original:
                 raise CheckError('storage_permissions', '存储迁移内容核验失败，请检查备份', 'runtime_directory')
@@ -959,7 +981,7 @@ try:
         target = plugin / 'install-status.json'
         if target.is_symlink():
             raise ValueError('安装状态文件路径不安全')
-        data = dict(product='aapanel GPT Firewall', version='0.1.17', plugin_name='free_waf',
+        data = dict(product='aapanel GPT Firewall', version='0.1.18', plugin_name='free_waf',
                     status=outcome, operation=operation, stage=stage, message=message,
                     task_id=identity['task_id'],
                     runtime_write=json.loads(os.environ.get('GPT_FIREWALL_RUNTIME_WRITE') or 'null'),
@@ -1009,8 +1031,8 @@ try:
                          'website_statistics.py', 'update_service.py', 'index.html', 'info.json', 'rule.json'):
                 file(plugin / name)
             info = load(plugin / 'info.json', dict)
-            if info.get('name') != 'free_waf' or info.get('versions') != '0.1.17':
-                raise CheckError('package_identity', '需要内部标识为 free_waf、版本为 0.1.17 的兼容升级包', 'info.json')
+            if info.get('name') != 'free_waf' or info.get('versions') != '0.1.18':
+                raise CheckError('package_identity', '需要内部标识为 free_waf、版本为 0.1.18 的兼容升级包', 'info.json')
             load(plugin / 'rule.json', list)
             for name in ('init.lua', 'waf.lua', 'drop_ip.log'):
                 path = runtime / name

@@ -124,13 +124,13 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
         module = sys.modules.get(key)
         if (module is None or getattr(module, '__file__', None) != path
                 or getattr(module, '_source_signature', None) != signature
-                or getattr(module, 'PLUGIN_VERSION', '') != '0.1.17'):
+                or getattr(module, 'PLUGIN_VERSION', '') != '0.1.18'):
             spec = importlib.util.spec_from_file_location(key, path)
             module = importlib.util.module_from_spec(spec)
             # Read source explicitly: same-second upgrades must not reuse stale bytecode.
             source = spec.loader.get_source(key)
             exec(compile(source, path, 'exec', dont_inherit=True), module.__dict__)
-            if getattr(module, 'PLUGIN_VERSION', '') != '0.1.17':
+            if getattr(module, 'PLUGIN_VERSION', '') != '0.1.18':
                 raise ValueError('服务版本不匹配，请重新打开插件')
             module._source_signature = signature
             sys.modules[key] = module
@@ -943,6 +943,46 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
             raise ValueError('不同目标数不能超过命中次数')
         return dict(value)
 
+    def __get_login_failure_conf(self):
+        return {'enabled': False, 'failure_paths': [], 'status_codes': [401, 403],
+                'window_seconds': 300, 'threshold': 5, 'ban_seconds': 3600}
+
+    def __login_failure_policy(self, value):
+        defaults = self.__get_login_failure_conf()
+        login_failure_policy = value
+        if (type(login_failure_policy) is not dict
+                or set(login_failure_policy) != set(defaults)
+                or type(login_failure_policy.get('enabled')) is not bool):
+            raise ValueError('登录失败策略字段不正确')
+        paths = login_failure_policy.get('failure_paths')
+        if type(paths) is not list or len(paths) > 32:
+            raise ValueError('登录失败路径必须是 0 至 32 条')
+        normalized_paths = []
+        for path in paths:
+            if (type(path) is not str or not 1 <= len(path) <= 512
+                    or not path.startswith('/') or any(ord(char) < 32 or ord(char) == 127 for char in path)):
+                raise ValueError('登录失败路径必须是以 / 开头的安全正则')
+            normalized_paths.append(path)
+        statuses = login_failure_policy.get('status_codes')
+        if (type(statuses) is not list or not 1 <= len(statuses) <= 8
+                or any(type(code) is not int or not 400 <= code <= 599 for code in statuses)
+                or len(set(statuses)) != len(statuses)):
+            raise ValueError('登录失败状态码必须是 1 至 8 个不重复的 400..599 整数')
+        window = login_failure_policy.get('window_seconds')
+        threshold = login_failure_policy.get('threshold')
+        ban_seconds = login_failure_policy.get('ban_seconds')
+        if type(window) is not int or not 10 <= window <= 86400:
+            raise ValueError('登录失败统计窗口必须为 10 至 86400 秒')
+        if type(threshold) is not int or not 2 <= threshold <= 1000:
+            raise ValueError('登录失败阈值必须为 2 至 1000 次')
+        if type(ban_seconds) is not int or not 60 <= ban_seconds <= 28800:
+            raise ValueError('登录失败封禁时长必须为 60 至 28800 秒')
+        if login_failure_policy['enabled'] and not normalized_paths:
+            raise ValueError('启用登录失败防护前至少配置一个失败路径')
+        return dict(enabled=login_failure_policy['enabled'], failure_paths=normalized_paths,
+                    status_codes=sorted(statuses), window_seconds=window,
+                    threshold=threshold, ban_seconds=ban_seconds)
+
     def get_scan_abuse_policy(self, get):
         try:
             site, config, raw = self.__repeat_site(get)
@@ -959,6 +999,24 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                 return self.__save_repeat_policy_locked(get, 'scan_abuse_policy')
         except Exception:
             return public.returnMsg(False, '配置正在修改或锁不可用，未保存扫描防护。')
+
+    def get_login_failure_policy(self, get):
+        try:
+            site, config, raw = self.__repeat_site(get)
+            policy = self.__login_failure_policy(config[site].get(
+                'login_failure_policy', self.__get_login_failure_conf()))
+            return self.__repeat_result(site, policy, raw)
+        except Exception:
+            return public.returnMsg(False, '无法读取登录失败防护；请检查站点及策略格式，未修改配置。')
+
+    def save_login_failure_policy(self, get):
+        if not self.__update_request_is_post():
+            return public.returnMsg(False, '登录失败防护保存仅接受面板 POST 请求。')
+        try:
+            with self.__endpoint_transaction():
+                return self.__save_repeat_policy_locked(get, 'login_failure_policy')
+        except Exception:
+            return public.returnMsg(False, '配置正在修改或配置锁不可用，未保存登录失败防护。')
 
     def __repeat_bulk_sites(self, get):
         text = getattr(get, 'siteNames', None)
@@ -1234,8 +1292,14 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
 
     def __save_repeat_policy_locked(self, get, policy_key='repeat_ban_policy'):
         import hashlib
-        validate = self.__scan_abuse_policy if policy_key == 'scan_abuse_policy' else self.__repeat_policy
-        defaults = self.__scan_abuse_defaults() if policy_key == 'scan_abuse_policy' else self.__repeat_defaults()
+        validators = {
+            'repeat_ban_policy': (self.__repeat_policy, self.__repeat_defaults()),
+            'scan_abuse_policy': (self.__scan_abuse_policy, self.__scan_abuse_defaults()),
+            'login_failure_policy': (self.__login_failure_policy, self.__get_login_failure_conf()),
+        }
+        if policy_key not in validators:
+            raise ValueError('不支持的站点策略')
+        validate, defaults = validators[policy_key]
         try:
             text = getattr(get, 'policy', None)
             if type(text) is not str or len(text.encode('utf-8')) > 16384:
@@ -2817,6 +2881,106 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
             url_white_ok,
             '当前 URL 白名单有 ' + str(len(url_white)) + ' 条。' if url_white_ok else '当前没有 URL 白名单规则。',
             '如有 API 或自动化客户端误报，请在白名单或工具页人工添加精确 URL 正则。'
+        ))
+
+        import stat
+        static_rule_files = [
+            'cn.json', 'scan_black.json', 'user_agent.json', 'user_agent_white.json',
+            'header.json', 'cookie.json', 'args.json', 'post.json', 'url.json', 'head_white.json'
+        ]
+        runtime_writable_files = [
+            'ip_black.json', 'ip_white.json', 'url_white.json', 'url_black.json'
+        ]
+        permission_issues = []
+        checked_permissions = 0
+        for name in static_rule_files + runtime_writable_files:
+            path = self.__path + 'rule/' + name
+            try:
+                info = os.lstat(path)
+                checked_permissions += 1
+                if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                    permission_issues.append(name + ':类型异常')
+                elif info.st_mode & 0o007:
+                    permission_issues.append(name + ':其他用户可写')
+            except OSError:
+                permission_issues.append(name + ':无法读取')
+        items.append(self.__safety_item(
+            'rule_permissions',
+            '规则文件权限',
+            checked_permissions == len(static_rule_files + runtime_writable_files) and not permission_issues,
+            ('已检查规则文件 ' + str(checked_permissions) + ' 个，权限未发现其他用户可写。'
+             if not permission_issues else '规则权限需要复核：' + '；'.join(permission_issues[:8])),
+            '静态规则应保持只读且不允许其他用户写入；运行数据仅允许面板和受管 Nginx 工作组写入。'
+        ))
+
+        write_log_body = ''
+        write_log_match = re.search(r"function\s+write_log\s*\([^)]*\)(.*?)\nend", init_lua, re.S)
+        if write_log_match:
+            write_log_body = write_log_match.group(1)
+        sensitive_scan_ok = (
+            'function scan_abuse_response_fingerprint' in init_lua
+            and 'scan_abuse_exceptions' in init_lua
+            and 'local observed_status=tonumber(ngx.var.status)' in init_lua
+            and 'scan_abuse_event(name,blocked_status)' not in write_log_body
+        )
+        items.append(self.__safety_item(
+            'sensitive_path_fingerprint',
+            '敏感路径响应校验',
+            sensitive_scan_ok,
+            ('敏感路径计数延迟到日志阶段，并核对最终 4xx/5xx 响应。'
+             if sensitive_scan_ok else '敏感路径响应指纹或日志阶段延迟校验不完整。'),
+            '不要只按 URL 名称封禁；应同时要求最终拒绝状态、站点范围和不同目标证据。'
+        ))
+
+        login_policy_bad = []
+        login_policy_enabled = 0
+        if not site_config_ok:
+            login_policy_bad.append('site.json 无法读取')
+        else:
+            for site_name, conf in site_config.items():
+                if type(conf) is not dict:
+                    login_policy_bad.append(str(site_name) + ':配置不是字典')
+                    continue
+                try:
+                    policy = self.__login_failure_policy(conf.get(
+                        'login_failure_policy', self.__get_login_failure_conf()))
+                    if policy.get('enabled'):
+                        login_policy_enabled += 1
+                except Exception:
+                    login_policy_bad.append(str(site_name) + ':策略格式异常')
+        items.append(self.__safety_item(
+            'login_failure_policy',
+            '登录失败防护策略',
+            not login_policy_bad,
+            ('已核对登录失败策略；当前启用 ' + str(login_policy_enabled) + ' 个站点，默认不自动启用。'
+             if not login_policy_bad else '登录失败策略需要复核：' + '；'.join(login_policy_bad[:8])),
+            '仅对明确配置的登录路径和状态码计数；新站点默认关闭，避免把普通 API 403 当作攻击。'
+        ))
+
+        nginx_warnings = []
+        nginx_conf_path = '/www/server/nginx/conf/nginx.conf'
+        waf_include_path = '/www/server/panel/vhost/nginx/free_waf.conf'
+        try:
+            nginx_conf = public.readFile(nginx_conf_path) or ''
+            if not isinstance(nginx_conf, str) or not nginx_conf:
+                nginx_warnings.append('Nginx 主配置无法读取')
+        except Exception:
+            nginx_warnings.append('Nginx 主配置读取失败')
+        try:
+            waf_include = public.readFile(waf_include_path) or ''
+            if not isinstance(waf_include, str) or not waf_include:
+                nginx_warnings.append('WAF 接入文件缺失或为空')
+            elif 'free_waf/init.lua' not in waf_include or 'free_waf/waf.lua' not in waf_include:
+                nginx_warnings.append('WAF 接入文件未发现运行入口')
+        except Exception:
+            nginx_warnings.append('WAF 接入文件读取失败')
+        items.append(self.__safety_item(
+            'nginx_warnings',
+            'Nginx 接入状态',
+            not nginx_warnings,
+            ('已读取宝塔 Nginx 配置和 WAF 接入文件，未发现静态接入告警。'
+             if not nginx_warnings else '只读检查发现：' + '；'.join(nginx_warnings)),
+            '出现告警时先备份并使用插件内一键修复；修复前不自动改规则、不下载依赖、不调用系统 Nginx。'
         ))
 
         ok_count = 0
@@ -5734,6 +5898,8 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                 site_config[sn]['cdn_trusted_proxy'] = [];
             if not 'registration_guard' in site_config[sn] or type(site_config[sn]['registration_guard']) != dict:
                 site_config[sn]['registration_guard'] = self.__get_registration_guard_conf();
+            if not 'login_failure_policy' in site_config[sn] or type(site_config[sn]['login_failure_policy']) != dict:
+                site_config[sn]['login_failure_policy'] = self.__get_login_failure_conf()
             if not 'disable_rule' in site_config[sn]:
                 site_config[sn]['disable_rule'] = {};
             for rule_name in ['url', 'post', 'args', 'cookie', 'user_agent', 'header']:
@@ -5792,6 +5958,7 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
             'cdn_trusted_proxy': [],
             'cdn_trust_mode': 'strict',
             'registration_guard': self.__get_registration_guard_conf(),
+            'login_failure_policy': self.__get_login_failure_conf(),
             'retry': self.__config['retry'],
             'retry_cycle': self.__config['retry_cycle'],
             'retry_time': self.__config['retry_time'],

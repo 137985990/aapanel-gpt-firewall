@@ -6,9 +6,109 @@ local cpath = "/www/server/free_waf/"
 local jpath = cpath .. "rule/"
 local json = require "cjson"
 local ngx_match = ngx.re.find
-error_rule = nil
 AUTO_BAN_SECONDS = 28800
 MAX_AUTO_BAN_SECONDS = 28800
+local request_context_fields = {'server_name','request_header','ip','ipn','request_uri','uri','uri_request_args','method','cycle','endtime','limit','retry','retry_time','retry_cycle','site_cc','error_rule','request_cookie','url_data','iparr','n','count','result','sval'}
+local request_context_keys = {}
+for _,field in ipairs(request_context_fields) do request_context_keys[field] = true end
+
+function request_context()
+	local type_fn = type
+	local ctx = ngx.ctx
+	if type_fn(ctx) ~= 'table' then
+		ctx = {}
+		ngx.ctx = ctx
+	end
+	local contexts = ctx.gpt_firewall_requests
+	if type_fn(contexts) ~= 'table' then
+		contexts = {}
+		ctx.gpt_firewall_requests = contexts
+	end
+	-- Use the request context itself for the main coroutine. This keeps the key
+	-- stable per request and lets isolated function tests run without chunk locals.
+	local key = coroutine.running()
+	if key == nil then key = ctx end
+	local state = contexts[key]
+	if type_fn(state) ~= 'table' then
+		if key == ctx and type_fn(ctx.gpt_firewall_request) == 'table' then
+			state = ctx.gpt_firewall_request
+		else
+			state = {}
+		end
+		contexts[key] = state
+	end
+	if key == ctx then ctx.gpt_firewall_request = state end
+	return state
+end
+
+function request_context_snapshot()
+	local state = request_context()
+	local saved = {}
+	local fields = request_context_fields or {
+		'server_name','request_header','ip','ipn','request_uri','uri','uri_request_args',
+		'method','cycle','endtime','limit','retry','retry_time','retry_cycle','site_cc',
+		'error_rule','request_cookie','url_data','iparr','n','count','result','sval'
+	}
+	for _,field in ipairs(fields) do saved[field] = _G[field] end
+	return state,saved
+end
+
+function request_context_restore(state,saved)
+	if type(state) ~= 'table' or type(saved) ~= 'table' then return end
+	local fields = request_context_fields or {
+		'server_name','request_header','ip','ipn','request_uri','uri','uri_request_args',
+		'method','cycle','endtime','limit','retry','retry_time','retry_cycle','site_cc',
+		'error_rule','request_cookie','url_data','iparr','n','count','result','sval'
+	}
+	for _,field in ipairs(fields) do _G[field] = saved[field] end
+end
+
+function install_request_context_proxy()
+	local type_fn = type
+	local rawget_fn = rawget
+	local rawset_fn = rawset
+	local getmetatable_fn = getmetatable
+	local setmetatable_fn = setmetatable
+	local fields = request_context_fields or {
+		'server_name','request_header','ip','ipn','request_uri','uri','uri_request_args',
+		'method','cycle','endtime','limit','retry','retry_time','retry_cycle','site_cc',
+		'error_rule','request_cookie','url_data','iparr','n','count','result','sval'
+	}
+	local keys = request_context_keys
+	if type_fn(keys) ~= 'table' then
+		keys = {}
+		for _,field in ipairs(fields) do keys[field] = true end
+	end
+	local current = getmetatable_fn(_G)
+	if current and current.__gpt_firewall_request_proxy then
+		for _,field in ipairs(fields) do rawset_fn(_G,field,nil) end
+		return
+	end
+	local previous_index = current and current.__index
+	local previous_newindex = current and current.__newindex
+	for _,field in ipairs(fields) do rawset_fn(_G,field,nil) end
+	local proxy = {
+		__gpt_firewall_request_proxy = true,
+		__index = function(target,key)
+			if keys[key] then return request_context()[key] end
+			if type_fn(previous_index) == 'function' then return previous_index(target,key) end
+			if type_fn(previous_index) == 'table' then return previous_index[key] end
+			return rawget_fn(target,key)
+		end,
+		__newindex = function(target,key,value)
+			if keys[key] then
+				request_context()[key] = value
+			elseif type_fn(previous_newindex) == 'function' then
+				previous_newindex(target,key,value)
+			elseif type_fn(previous_newindex) == 'table' then
+				previous_newindex[key] = value
+			else
+				rawset_fn(target,key,value)
+			end
+		end
+	}
+	setmetatable_fn(_G,proxy)
+end
 
 function read_file(name)
     fbody = read_file_body(jpath .. name .. '.json')
@@ -345,7 +445,7 @@ function repeat_ban_valid_record(row)
 	end
 	if row.duration < 60 or row.duration > 31536000 or row.expires_at-row.started_at ~= row.duration then return false end
 	if row.window_seconds < 60 or row.window_seconds > 604800 or row.threshold < 2 or row.threshold > 1000 or row.trigger_count < row.threshold or row.trigger_count > 1000 then return false end
-	local reasons = {cc=true,registration_abuse_verify=true,registration_abuse_register=true,endpoint_limit=true,['404_flood']=true,scan_abuse=true}
+	local reasons = {cc=true,registration_abuse_verify=true,registration_abuse_register=true,endpoint_limit=true,['404_flood']=true,scan_abuse=true,login_failure=true}
 	if not reasons[row.reason] then return false end
 	if type(row.path) ~= 'string' or #row.path < 1 or #row.path > 512 or string.sub(row.path,1,1) ~= '/' or string.find(row.path,'[%c?#\\]') or string.find(row.path,'\194[\128-\159]') then return false end
 	return true
@@ -605,7 +705,7 @@ end
 
 function repeat_ban_event(site, client_ip, seconds, reason, path)
 	local policy = repeat_ban_policy(site)
-	local reasons = {cc=true,registration_abuse_verify=true,registration_abuse_register=true,['404_flood']=true,scan_abuse=true}
+	local reasons = {cc=true,registration_abuse_verify=true,registration_abuse_register=true,['404_flood']=true,scan_abuse=true,login_failure=true}
 	if not policy or not reasons[reason] then return false end
 	client_ip = endpoint_normalize_ip(client_ip)
 	if not client_ip or type(site) ~= 'string' or #site > 253 or type(seconds) ~= 'number' or seconds < 1 or seconds > 28800 then return false end
@@ -1055,7 +1155,10 @@ function compare_ip(ips)
 end
 
 function write_log(name,rule,blocked_status)
-	scan_abuse_event(name,blocked_status)
+	local state = request_context()
+	if type(blocked_status) == 'number' then
+		state.scan_abuse_pending = {reason=name,blocked_status=blocked_status}
+	end
 	local retry_key = 'retry_' .. ip
 	local count,_ = ngx.shared.free_waf:get(retry_key)
 	if count then
@@ -1445,20 +1548,69 @@ function scan_abuse_target(path)
 		end
 		return path,'env'
 	end
-	if string.match(path,'/%.git/config$') or string.match(path,'/%.git/HEAD$') or string.match(path,'/%.git/head$') then return path,'repository' end
-	if string.match(path,'/%.aws/credentials$') or string.match(path,'/%.ssh/id_rsa$') or path=='/etc/shadow' or path=='/proc/self/environ' then return path,'credentials' end
+	if path == '/server-status' or path == '/server-info' or
+		string.find(path,'/server-status/',1,true) or string.find(path,'/server-info/',1,true) then
+		return path,'endpoint'
+	end
+	local repository_leaf = string.match(path,'/%.git/([^/]+)$')
+	if repository_leaf == 'head' or repository_leaf == 'HEAD' or
+		repository_leaf == 'config' or repository_leaf == 'description' or
+		repository_leaf == 'index' or repository_leaf == 'packed-refs' then
+		return path,'repository'
+	end
+	if string.find(path,'/%.ssh/',1,true) or string.match(path,'/%.ssh$') or
+		string.find(path,'authorized_keys',1,true) or string.find(path,'known_hosts',1,true) or
+		string.find(path,'id_rsa',1,true) or string.find(path,'id_ed25519',1,true) or
+		string.find(path,'/.aws/credentials',1,true) or string.find(path,'/web.config',1,true) or
+		string.find(path,'appsettings.json',1,true) or string.match(leaf,'^appsettings%.[%w_.-]+%.json$') or
+		string.match(leaf,'^.+%.[pk]em$') or string.match(leaf,'^.+%.key$') or
+		path=='/etc/shadow' or path=='/proc/self/environ' then
+		return path,'credentials'
+	end
+	if string.match(leaf,'^config[%w_.-]*%.json$') or string.match(leaf,'^config[%w_.-]*%.ya?ml$') then
+		return path,'credentials'
+	end
 	return nil
+end
+
+function scan_abuse_exceptions(site,current_uri)
+	local current=site_config[site]
+	local exceptions=type(current)=='table' and current.scan_abuse_exceptions
+	if type(exceptions)~='table' then return false end
+	for _,pattern in ipairs(exceptions) do
+		if type(pattern)=='string' and #pattern>0 and #pattern<=512 then
+			local ok,matched=pcall(ngx_match,current_uri,pattern,'isjo')
+			if ok and matched then return true end
+		end
+	end
+	return false
+end
+
+function scan_abuse_response_fingerprint(site,current_uri,blocked_status,observed_status)
+	if scan_abuse_exceptions(site,current_uri) then return false end
+	if type(blocked_status)~='number' or blocked_status<400 or blocked_status>599 then return false end
+	if observed_status ~= nil then
+		if type(observed_status) ~= 'number' or observed_status < 400 or observed_status > 599
+			or observed_status ~= blocked_status then return false end
+	else
+		observed_status = blocked_status
+	end
+	-- The configured rejection and final response are retained in the fingerprint.
+	return ngx.md5(tostring(observed_status)..':'..tostring(blocked_status)..':'..current_uri)
 end
 
 function scan_abuse_event(reason,blocked_status)
 	if type(blocked_status)~='number' or blocked_status<400 or blocked_status>599 or blocked_status~=math.floor(blocked_status) then return false end
 	local allowed={user_agent=true,url=true,args=true,post=true,header=true,cookie=true,scan=true}
 	if not allowed[reason] then return false end
+	local observed_status=tonumber(ngx.var.status)
 	local policy=scan_abuse_policy(server_name)
 	if not policy then return false end
 	local path,family=scan_abuse_target(ngx.var.uri)
 	local address=endpoint_normalize_ip(ip)
 	if not path or not address then return false end
+	local response_fingerprint=scan_abuse_response_fingerprint(server_name,ngx.var.uri,blocked_status,observed_status)
+	if not response_fingerprint then return false end
 	local site=site_config[server_name]
 	if site.cdn then
 		local proxies=site.cdn_trusted_proxy
@@ -1470,7 +1622,10 @@ function scan_abuse_event(reason,blocked_status)
 	local bans,shared=ngx.shared.free_waf_drop_ip,ngx.shared.free_waf
 	if not ban_key or bans:get(ban_key) then return false end
 	local signature=table.concat({policy.window_seconds,policy.hit_threshold,policy.distinct_targets,policy.min_families,policy.ban_seconds},':')
-	local key='scan-abuse:v2:'..ngx.md5(ban_key..':'..signature)
+	-- The fingerprint validates each event's final rejection. It must not split
+	-- the evidence bucket by URL, otherwise a multi-target scan never reaches
+	-- the configured threshold.
+	local key='scan-abuse:v3:'..ngx.md5(ban_key..':'..signature)
 	local ok,result=pcall(function()
 		local now=ngx.time()
 		local nonce=ngx.var.request_id
@@ -1501,7 +1656,7 @@ function scan_abuse_event(reason,blocked_status)
 		-- Read live markers, not cumulative additions: unrelated legacy set() may evict keys.
 		local targets,families=0,0
 		for index=0,63 do if shared:get(prefix..':target:'..index) then targets=targets+1 end end
-		for _,kind in ipairs({'env','repository','credentials'}) do if shared:get(prefix..':family:'..kind) then families=families+1 end end
+		for _,kind in ipairs({'env','repository','credentials','endpoint'}) do if shared:get(prefix..':family:'..kind) then families=families+1 end end
 		if hits<policy.hit_threshold or targets<policy.distinct_targets or families<policy.min_families then return false end
 		if shared:get(key)~=marker or ngx.time()-started>=policy.window_seconds then return false end
 		if not shared:safe_add(prefix..':claimed',true,ttl) then return false end
@@ -1810,21 +1965,10 @@ function header_rule()
 end
 
 function read_request_body()
-	-- Reading a body can yield to another request in the same worker. Restore
-	-- this invocation's inputs before the legacy rule functions resume.
-	local saved_site,saved_headers,saved_ip,saved_ipn = server_name,request_header,ip,ipn
-	local saved_request_uri,saved_uri,saved_args,saved_method = request_uri,uri,uri_request_args,method
-	local saved_cycle,saved_endtime,saved_limit,saved_site_cc = cycle,endtime,limit,site_cc
-	local saved_retry,saved_retry_time,saved_retry_cycle = retry,retry_time,retry_cycle
-	local saved_cookie,saved_error,saved_url_data = request_cookie,error_rule,url_data
-	local saved_iparr,saved_n,saved_count = iparr,n,count
+	-- Body parsing may yield or fail after touching legacy scratch fields.
+	local state,saved = request_context_snapshot()
 	local ok,result = pcall(ngx.req.read_body)
-	server_name,request_header,ip,ipn = saved_site,saved_headers,saved_ip,saved_ipn
-	request_uri,uri,uri_request_args,method = saved_request_uri,saved_uri,saved_args,saved_method
-	cycle,endtime,limit,site_cc = saved_cycle,saved_endtime,saved_limit,saved_site_cc
-	retry,retry_time,retry_cycle = saved_retry,saved_retry_time,saved_retry_cycle
-	request_cookie,error_rule,url_data = saved_cookie,saved_error,saved_url_data
-	iparr,n,count = saved_iparr,saved_n,saved_count
+	request_context_restore(state,saved)
 	if not ok then error(result,0) end
 	return result
 end
@@ -2626,7 +2770,7 @@ function min_route()
 	if ngx.var.server_name == 'gpt-firewall-health.invalid' then
 		local nonce = string.match(uri or '', '^/_gpt_firewall_health/([0-9a-f]+)$')
 		if nonce and #nonce == 32 then
-			return_message(200, {product='aapanel GPT Firewall', version='0.1.17',
+			return_message(200, {product='aapanel GPT Firewall', version='0.1.18',
 				nonce=nonce, worker_pid=ngx.worker.pid()})
 		else
 			ngx.exit(404)
@@ -2678,16 +2822,61 @@ function is_scan_like_404_path(current_uri)
 	return false
 end
 
+function login_failure_guard()
+	local current_server_name=server_name
+	local current=site_config[current_server_name]
+	local login_failure_policy=type(current)=='table' and current.login_failure_policy
+	if type(login_failure_policy)~='table' or login_failure_policy.enabled ~= true then return false end
+	if type(login_failure_policy.failure_paths)~='table' or #login_failure_policy.failure_paths==0 then return false end
+	if type(login_failure_policy.status_codes)~='table' or #login_failure_policy.status_codes<1 or #login_failure_policy.status_codes>8 then return false end
+	if type(login_failure_policy.window_seconds)~='number' or login_failure_policy.window_seconds<10 or login_failure_policy.window_seconds>86400 then return false end
+	if type(login_failure_policy.threshold)~='number' or login_failure_policy.threshold<2 or login_failure_policy.threshold>1000 then return false end
+	if type(login_failure_policy.ban_seconds)~='number' or login_failure_policy.ban_seconds<60 or login_failure_policy.ban_seconds>28800 then return false end
+	local current_uri=ngx.var.uri or uri or '/'
+	local path_match=false
+	for _,pattern in ipairs(login_failure_policy.failure_paths) do
+		if type(pattern)=='string' and #pattern>0 then
+			local ok,matched=pcall(ngx_match,current_uri,pattern,'isjo')
+			if ok and matched then path_match=true; break end
+		end
+	end
+	if not path_match then return false end
+	local response_status=tonumber(ngx.var.status)
+	if not response_status then return false end
+	local status_match=false
+	for _,status_code in ipairs(login_failure_policy.status_codes or {}) do
+		if response_status==status_code then status_match=true; break end
+	end
+	if not status_match then return false end
+	local address=endpoint_normalize_ip(ip or get_client_ip())
+	if not address or ip_white() or url_white() then return false end
+	if manual_site_ban_guard(true) or repeat_ban_guard(true) or drop(true) or ip_black(true) then return false end
+	local count_key='login-failure:v1:'..ngx.md5(tostring(current_server_name)..':'..address)
+	local shared=ngx.shared.free_waf
+	local added,err=shared:safe_add(count_key,0,login_failure_policy.window_seconds)
+	if not added and err~='exists' then return false end
+	local count=shared:incr(count_key,1)
+	if not count or count<login_failure_policy.threshold then return false end
+	local ban_key=cc_state_key('ban',current_server_name,address)
+	if not ban_key then return false end
+	if ngx.shared.free_waf_drop_ip:safe_add(ban_key,(tonumber(retry) or 1)+1,login_failure_policy.ban_seconds) then
+		shared:delete(count_key)
+		write_drop_ip_entry(address,current_server_name,ngx.var.request_uri or current_uri,login_failure_policy.ban_seconds,'login_failure')
+		repeat_ban_event(current_server_name,address,login_failure_policy.ban_seconds,'login_failure',current_uri)
+		return true
+	end
+	return false
+end
+
 function ban_404_accumulate()
-	-- This log-only path is synchronous. Legacy helpers also write scratch globals;
-	-- restore them even on early returns/errors while another access coroutine waits.
-	local saved_site,saved_header,saved_ip,saved_ipn = server_name,request_header,ip,ipn
-	local saved_request_uri,saved_uri,saved_retry = request_uri,uri,retry
-	local saved_error_rule,saved_url_data = error_rule,url_data
-	local saved_iparr,saved_n,saved_count = iparr,n,count
+	-- The log phase shares request state with access, but must not leave scratch
+	-- values from its identity rebuild in the suspended access context.
+	local state,saved = request_context_snapshot()
+	local pending = state.scan_abuse_pending
+	state.scan_abuse_pending = nil
 	local ok,result = pcall(function()
 		local status = ngx.var.status
-		if tostring(status) ~= "404" then return false end
+		if tostring(status) ~= "404" and type(pending) ~= 'table' then return false end
 		local site_name = ngx.var.server_name or ''
 		if config['compatibility_profile'] == 'bt-free-waf-8.4' and type(config['site_aliases']) == 'table' then
 			local canonical = config['site_aliases'][site_name]
@@ -2699,8 +2888,10 @@ function ban_404_accumulate()
 		local site = site_config[site_name]
 		if site and site['open'] ~= true then return false end
 		local current_uri = ngx.var.uri or ''
-		if ngx_match(current_uri,"\\.(jpg|jpeg|png|gif|css|js|ico|woff|woff2|svg)$","isjo") then return false end
-		if not is_scan_like_404_path(current_uri) then return false end
+		if tostring(status) == "404" then
+			if ngx_match(current_uri,"\\.(jpg|jpeg|png|gif|css|js|ico|woff|woff2|svg)$","isjo") then return false end
+			if not is_scan_like_404_path(current_uri) then return false end
+		end
 		if site and site['cdn'] then
 			-- Legacy header acceptance is not sufficient proof for an automatic ban.
 			local proxies = site['cdn_trusted_proxy']
@@ -2724,13 +2915,16 @@ function ban_404_accumulate()
 		if not key_404 or not ban_key then return false end
 		-- Preserve legacy raw-IP guard/allowlist matching; only new keys normalize it.
 		ip = request_ip
-		ipn = arrip(ip)
+		ipn = arrip(request_ip)
 		request_uri = ngx.var.request_uri or current_uri
 		uri = ngx.unescape_uri(current_uri)
 		retry = (site and site['retry']) or config['retry'] or 6
+		login_failure_guard()
 		if ip_white() or user_agent_white() or url_white() then return false end
 		-- Log phase cannot send a response; existing bans must not become new events.
 		if manual_site_ban_guard(true) or repeat_ban_guard(true) or drop(true) or ip_black(true) then return false end
+		if pending then scan_abuse_event(pending.reason,pending.blocked_status) end
+		if tostring(status) ~= "404" then return false end
 		local cnt,_ = ngx.shared.free_waf:get(key_404)
 		if cnt and cnt >= 80 then
 			-- Share the site's short-ban record, not CC's separate 60-second duration.
@@ -2747,10 +2941,7 @@ function ban_404_accumulate()
 		ngx.shared.free_waf:incr(key_404, 1)
 		return false
 	end)
-	server_name,request_header,ip,ipn = saved_site,saved_header,saved_ip,saved_ipn
-	request_uri,uri,retry = saved_request_uri,saved_uri,saved_retry
-	error_rule,url_data = saved_error_rule,saved_url_data
-	iparr,n,count = saved_iparr,saved_n,saved_count
+	request_context_restore(state,saved)
 	if not ok then error(result,0) end
 	return result
 end
@@ -2824,6 +3015,8 @@ function run_btwaf()
 		post_data()
 	end
 end
+
+install_request_context_proxy()
 
 -- Capture exactly the loaded configuration and snapshot before workers fork.
 -- HTTP proof never rereads disk; changes require a checked smooth reload.

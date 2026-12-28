@@ -185,6 +185,48 @@ class LuaPolicyTest(unittest.TestCase):
         self.assertIn("phpmyadmin", body)
         self.assertIn("\\.env", body)
 
+    def test_request_state_is_bound_to_ngx_ctx_not_module_globals(self):
+        self.assertIn("function request_context()", self.init_lua)
+        self.assertIn("ngx.ctx", self.init_lua)
+        self.assertIn("gpt_firewall_request", self.init_lua)
+        for field in (
+            "server_name", "request_header", "ip", "ipn", "request_uri", "uri",
+            "uri_request_args", "method", "cycle", "endtime", "limit", "retry",
+            "retry_time", "retry_cycle", "site_cc", "error_rule", "request_cookie",
+            "url_data", "iparr",
+        ):
+            with self.subTest(field=field):
+                self.assertRegex(
+                    self.init_lua,
+                    r"request_context_fields.*\b" + re.escape(field) + r"\b",
+                )
+
+    def test_sensitive_scan_targets_cover_common_secret_files_and_endpoints(self):
+        body = self._function_body("scan_abuse_target")
+        for token in (
+            "server-status", "server-info", "%.ssh", "authorized_keys",
+            "web.config", "appsettings.json", "%.git", "HEAD", "config",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, body)
+
+    def test_sensitive_scan_policy_has_response_fingerprint_and_site_exceptions(self):
+        self.assertIn("scan_abuse_response_fingerprint", self.init_lua)
+        self.assertIn("scan_abuse_exceptions", self.init_lua)
+        body = self._function_body("scan_abuse_event")
+        self.assertIn("ngx.var.status", body)
+        self.assertIn("response_fingerprint", body)
+
+    def test_login_failure_guard_is_default_off_and_site_scoped(self):
+        self.assertIn("function login_failure_guard(", self.init_lua)
+        body = self._function_body("login_failure_guard")
+        self.assertIn("login_failure_policy", body)
+        self.assertIn("enabled ~= true", body)
+        self.assertIn("current_server_name", body)
+        self.assertIn("ban_seconds", body)
+        self.assertNotIn("example.com", body)
+        self.assertNotIn("192.0.2.1", body)
+
     def test_cdn_client_ip_uses_validated_forwarded_ip(self):
         body = self._function_body("get_client_ip")
         self.assertIn("first_client_ip_from_header(header_tmp, site_config[server_name]['cdn_header_order'])", body)
