@@ -114,6 +114,9 @@ class PublishedSourceFingerprintTest(unittest.TestCase):
                 ('0.1.16', 'fd7e9738c0f5067bbe8c4ecf95cb0689bbb2f3c7bbfd9bd65aa6d446b8242ab6')):
             with self.subTest(version=version):
                 self.assertIn(digest, fingerprints)
+        # Exact init.lua digest from the deployed v0.1.17 package.
+        self.assertIn('0e76a60a773ff274e04915528581e1674ac3f15c1c73fe75001bb415bc3a0e4d',
+                      fingerprints)
 
 
 MOCK_NGINX = r'''#!/bin/bash
@@ -173,7 +176,7 @@ class OfflineInstallerTest(unittest.TestCase):
             self.write(self.plugin / name, "# imported backend; prior version unavailable\n")
         shutil.copyfile(str(PLUGIN_SOURCE / 'ban_store.py'), str(self.plugin / 'ban_store.py'))
         self.write(self.plugin / "index.html", "<html>already imported UI</html>\n")
-        self.write_json(self.plugin / "info.json", {"name": "free_waf", "versions": "0.1.18"})
+        self.write_json(self.plugin / "info.json", {"name": "free_waf", "versions": "0.1.19"})
         self.write_json(self.plugin / "rule.json", ["scanner_signature"])
         self.write(self.runtime / "init.lua", OLD_LUA)
         self.write(self.runtime / "waf.lua", "run_btwaf()\n")
@@ -278,7 +281,7 @@ class OfflineInstallerTest(unittest.TestCase):
         self.assertEqual((self.plugin / "free_waf_main.py").read_bytes(), backend)
         status = self.status()
         self.assertEqual(status["status"], "success")
-        self.assertEqual(status["version"], "0.1.18")
+        self.assertEqual(status["version"], "0.1.19")
         self.assertEqual(status["plugin_name"], "free_waf")
         self.assertTrue(status["waf_active"])
         self.assertTrue(status["runtime_changed"])
@@ -527,7 +530,7 @@ class OfflineInstallerTest(unittest.TestCase):
                 self.assertFalse(self.calls())
 
     def test_wrong_package_identity_is_rejected(self):
-        self.write_json(self.plugin / "info.json", {"name": "gpt_firewall", "versions": "0.1.18"})
+        self.write_json(self.plugin / "info.json", {"name": "gpt_firewall", "versions": "0.1.19"})
         self.assert_failed_without_runtime_change(self.run_installer(), self.state_snapshot())
 
     def test_wrong_package_version_is_rejected(self):

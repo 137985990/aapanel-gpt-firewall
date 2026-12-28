@@ -246,6 +246,7 @@ KNOWN_COMMUNITY_LUA_SHA256 = frozenset({
     '9f06c3b1531a0dc036e19e12205ff2ec146f90720c81cef893847725d5354790',
     'fa409a492eb91ae7a214dca95e39fe8ee06e9e30a290bf057fce95d7b44df806',
     'acecd6c0bca489dd98fb70efd4b8eeedb8752880cd522fb120f0a96c73460909',
+    '0e76a60a773ff274e04915528581e1674ac3f15c1c73fe75001bb415bc3a0e4d',
 })
 
 def source_profile(runtime):
@@ -981,7 +982,7 @@ try:
         target = plugin / 'install-status.json'
         if target.is_symlink():
             raise ValueError('安装状态文件路径不安全')
-        data = dict(product='aapanel GPT Firewall', version='0.1.18', plugin_name='free_waf',
+        data = dict(product='aapanel GPT Firewall', version='0.1.19', plugin_name='free_waf',
                     status=outcome, operation=operation, stage=stage, message=message,
                     task_id=identity['task_id'],
                     runtime_write=json.loads(os.environ.get('GPT_FIREWALL_RUNTIME_WRITE') or 'null'),
@@ -1031,8 +1032,8 @@ try:
                          'website_statistics.py', 'update_service.py', 'index.html', 'info.json', 'rule.json'):
                 file(plugin / name)
             info = load(plugin / 'info.json', dict)
-            if info.get('name') != 'free_waf' or info.get('versions') != '0.1.18':
-                raise CheckError('package_identity', '需要内部标识为 free_waf、版本为 0.1.18 的兼容升级包', 'info.json')
+            if info.get('name') != 'free_waf' or info.get('versions') != '0.1.19':
+                raise CheckError('package_identity', '需要内部标识为 free_waf、版本为 0.1.19 的兼容升级包', 'info.json')
             load(plugin / 'rule.json', list)
             for name in ('init.lua', 'waf.lua', 'drop_ip.log'):
                 path = runtime / name
