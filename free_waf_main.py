@@ -124,13 +124,13 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
         module = sys.modules.get(key)
         if (module is None or getattr(module, '__file__', None) != path
                 or getattr(module, '_source_signature', None) != signature
-                or getattr(module, 'PLUGIN_VERSION', '') != '0.1.19'):
+                or getattr(module, 'PLUGIN_VERSION', '') != '0.1.20'):
             spec = importlib.util.spec_from_file_location(key, path)
             module = importlib.util.module_from_spec(spec)
             # Read source explicitly: same-second upgrades must not reuse stale bytecode.
             source = spec.loader.get_source(key)
             exec(compile(source, path, 'exec', dont_inherit=True), module.__dict__)
-            if getattr(module, 'PLUGIN_VERSION', '') != '0.1.19':
+            if getattr(module, 'PLUGIN_VERSION', '') != '0.1.20':
                 raise ValueError('服务版本不匹配，请重新打开插件')
             module._source_signature = signature
             sys.modules[key] = module
@@ -2857,30 +2857,46 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
             runtime_count = None
         items.append(self.__safety_item(
             'runtime_bans_empty',
-            '运行时封禁为空',
-            runtime_count == 0,
+            '运行时封禁可读取',
+            runtime_count is not None,
             ('当前运行时封禁有 ' + str(runtime_count) + ' 条。' if runtime_count is not None
              else '运行时封禁读取失败，无法核实是否为空。'),
-            '封禁页仅用于人工复核和清理。'
+            '运行时封禁是动态防护状态；数量不为零不代表基线失败，按需人工复核原因和到期时间。'
         ))
 
-        ip_black = self.__get_rule('ip_black') or []
+        def read_rule_state(name):
+            path = self.__path + 'rule/' + name + '.json'
+            try:
+                raw = self.__read_policy(path)
+                if isinstance(raw, str) and raw.strip():
+                    value = json.loads(raw)
+                else:
+                    value = self.__get_rule(name)
+                if value is False or not isinstance(value, list):
+                    return None, '不可用'
+                return value, None
+            except Exception:
+                return None, '不可用'
+
+        ip_black, ip_black_error = read_rule_state('ip_black')
         items.append(self.__safety_item(
             'ip_black_empty',
-            'IP黑名单为空',
-            len(ip_black) == 0,
-            '当前 IP 黑名单有 ' + str(len(ip_black)) + ' 条。',
-            '除非人工明确添加 IP 或网段，否则保持为空。'
+            'IP黑名单状态',
+            ip_black_error is None,
+            ('当前 IP 黑名单有 ' + str(len(ip_black)) + ' 条。' if ip_black_error is None
+             else 'IP 黑名单不可用，未把它当成空列表。'),
+            '黑名单存在本身不是故障；重点核对来源、范围、到期时间和白名单冲突。'
         ))
 
-        url_white = self.__get_rule('url_white') or []
-        url_white_ok = len(url_white) > 0
+        url_white, url_white_error = read_rule_state('url_white')
+        url_white_ok = url_white_error is None
         items.append(self.__safety_item(
             'url_white_api_compat',
             'URL白名单兼容项',
             url_white_ok,
-            '当前 URL 白名单有 ' + str(len(url_white)) + ' 条。' if url_white_ok else '当前没有 URL 白名单规则。',
-            '如有 API 或自动化客户端误报，请在白名单或工具页人工添加精确 URL 正则。'
+            ('当前 URL 白名单有 ' + str(len(url_white)) + ' 条。' if url_white_ok
+             else 'URL 白名单不可用，未把读取失败当成空配置。'),
+            '没有白名单不是故障；只有确认存在误报时，才人工添加精确 URL 正则。'
         ))
 
         import stat
@@ -2972,6 +2988,8 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                 nginx_warnings.append('WAF 接入文件缺失或为空')
             elif 'free_waf/init.lua' not in waf_include or 'free_waf/waf.lua' not in waf_include:
                 nginx_warnings.append('WAF 接入文件未发现运行入口')
+            elif not re.search(r'\blog_by_lua(?:_file|_block)?\b', waf_include):
+                nginx_warnings.append('WAF 接入文件未发现 log_by_lua，持续扫描和 404 计数无法核验')
         except Exception:
             nginx_warnings.append('WAF 接入文件读取失败')
         items.append(self.__safety_item(
@@ -3501,7 +3519,7 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                 tmp.append(get.ruleUri)
                 tmp.append(get.ruleValue)
                 if get.ruleName == 'url_tell': 
-                    self.__write_log('添加站点 [ '+get.siteName+' ] URI [ '+get.ruleUri+' ] 加密保护规则，参数口令 [ '+get.ruleValue+' ]，口令值 [ '+get.rulePass+' ]');
+                    self.__write_log('添加站点 [ '+get.siteName+' ] URI [ '+get.ruleUri+' ] 加密保护规则，参数名 [ '+get.ruleValue+' ]');
                     tmp.append(get.rulePass)
                 else:
                     self.__write_log('添加站点 [ '+get.siteName+' ] URI [ '+get.ruleUri+' ] 过滤规则 [ '+get.ruleValue+' ]');
@@ -3740,6 +3758,43 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
     def __safe_text(self, value):
         return html.escape(str(value), quote=True)
 
+    def __public_uri(self, value):
+        """Keep only a display path; query strings may contain tokens or form data."""
+        text = str(value or '')
+        text = re.sub(r'^https?://[^/]*', '', text, flags=re.I)
+        text = text.split('?', 1)[0].split('#', 1)[0]
+        if not text:
+            text = '/'
+        if not text.startswith('/'):
+            text = '/' + text
+        return text[:2048]
+
+    def __public_user_agent(self, value):
+        """Return a stable client category instead of the raw User-Agent string."""
+        ua = str(value or '').lower()
+        if not ua:
+            return '未知客户端'
+        if any(token in ua for token in ('bot', 'spider', 'crawler')):
+            return '疑似爬虫'
+        if any(token in ua for token in ('curl/', 'wget/', 'python-', 'requests', 'httpx',
+                                         'okhttp', 'postmanruntime', 'axios', 'node-fetch',
+                                         'undici', 'java/')):
+            return '已知 API 工具'
+        if any(token in ua for token in ('micromessenger', 'qqbrowser', 'samsungbrowser',
+                                         'ucbrowser', 'ucweb', 'edg/', 'edge/', 'opr/',
+                                         'opera', 'chrome/', 'crios/', 'firefox/', 'fxios/',
+                                         'safari/')):
+            browser = '浏览器'
+        else:
+            browser = '未知浏览器'
+        if any(token in ua for token in ('iphone', 'ipad', 'ipod', 'android')):
+            device = '移动设备'
+        elif any(token in ua for token in ('windows', 'macintosh', 'linux')):
+            device = '桌面设备'
+        else:
+            device = '未知设备'
+        return browser + ' / ' + device
+
     def __date_list(self, days):
         import datetime
         try:
@@ -3881,14 +3936,13 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
             'time': self.__safe_text(row[0]),
             'ip': self.__safe_text(row[1]),
             'method': self.__safe_text(row[2]),
-            'uri': self.__safe_text(row[3]),
-            'user_agent': self.__safe_text(row[4]),
+            'uri': self.__safe_text(self.__public_uri(row[3])),
+            'user_agent': self.__safe_text(self.__public_user_agent(row[4])),
             'rule_type': self.__safe_text(row[5]),
             'rule': self.__safe_text(row[6]),
             'site': self.__safe_text(site),
             'date': self.__safe_text(date_str),
-            'line_no': line_no,
-            'raw': self.__safe_text(raw_line)
+            'line_no': line_no
         }
 
     def __legacy_log_budget(self):
@@ -4160,7 +4214,7 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                     summary={'matched': total})
 
     def get_report_http_detail(self, get):
-        """Return one structured WAF log row with raw JSON for the detail drawer."""
+        """Return one structured WAF log row without raw request contents."""
         log_dir = '/www/wwwlogs/free_waf_log/'
         siteName = str(getattr(get, 'siteName', '') or '').strip()
         date_str = str(getattr(get, 'date', '') or '').strip()
@@ -4195,8 +4249,7 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                     row = json.loads(raw_line)
                     if type(row) is not list or len(row) < 6:
                         raise ValueError('日志格式不正确')
-                    return dict(status=True, data=self.__parse_waf_log_row(row, siteName, date_str, 0, raw_line),
-                                raw=html.escape(raw_line, quote=True))
+                    return dict(status=True, data=self.__parse_waf_log_row(row, siteName, date_str, 0, raw_line))
             if line_no > self.LEGACY_LOG_MAX_LINES:
                 return public.returnMsg(False, '旧行号超出读取预算，请重新查询日志后查看详情')
             deadline, read_bytes = time.monotonic() + self.LEGACY_LOG_MAX_SECONDS, 0
@@ -4217,7 +4270,7 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                         if type(row) is not list or len(row) < 6:
                             raise ValueError('日志格式不正确')
                         return dict(status=True, data=self.__parse_waf_log_row(
-                            row, siteName, date_str, line_no, raw_line), raw=html.escape(raw_line, quote=True))
+                            row, siteName, date_str, line_no, raw_line))
             return public.returnMsg(False, '日志记录不存在')
         except:
             return public.returnMsg(False, '日志详情读取失败')
@@ -4915,7 +4968,7 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                         if type(row) != list or len(row) < 6:
                             continue
                         ip = str(row[1])
-                        uri = str(row[3])
+                        uri = self.__public_uri(row[3])
                         rule_type = str(row[5])
                         total_hits += 1
                         unique_ips.add(ip)
@@ -4959,7 +5012,7 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                           or not re.fullmatch(r'[\w.\[\]:-]+', site_name)):
             return public.returnMsg(False, '站点筛选参数不正确')
         params = SimpleNamespace(days=days, line_limit=line_limit, siteName=site_name)
-        key = json.dumps(['website-statistics-v4-devices', time.strftime('%Y-%m-%d'), site_name, days, line_limit], ensure_ascii=False)
+        key = json.dumps(['website-statistics-v5-sanitized', time.strftime('%Y-%m-%d'), site_name, days, line_limit], ensure_ascii=False)
         force = str(getattr(get, 'force', '')).lower() in ('1', 'true')
         result = website_reports.request(key, lambda: self.__build_website_statistics_summary(params), force=force)
         if 'site_options' not in result:

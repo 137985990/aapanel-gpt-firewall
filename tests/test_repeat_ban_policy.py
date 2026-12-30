@@ -1071,7 +1071,8 @@ class BanEscalationStoreTest(unittest.TestCase):
         self.assertEqual(len(self.store().read_snapshot()['bans']), 3)
 
     def test_all_reasons_canonical_ipv6_and_trigger_count_above_threshold_are_valid(self):
-        for reason in ('cc', 'registration_abuse_verify', 'registration_abuse_register', 'endpoint_limit', '404_flood'):
+        for reason in ('cc', 'registration_abuse_verify', 'registration_abuse_register', 'endpoint_limit',
+                       '404_flood', 'login_failure'):
             row = record(reason=reason, ip='2001:db8::1', trigger_count=1000, path='/a+b/(draft)/[x]/100%')
             self.snapshot([row])
             self.assertEqual(self.store().active_bans('fixture.example'), [row])

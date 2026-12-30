@@ -45,7 +45,7 @@ class StatisticsContractTests(unittest.TestCase):
         )
 
     def test_version_and_empty_response_preserve_legacy_contract(self):
-        self.assertEqual(self.module.PLUGIN_VERSION, "0.1.19")
+        self.assertEqual(self.module.PLUGIN_VERSION, "0.1.20")
         result = self.service().build()
         self.assertEqual(result["schema_version"], 2)
         self.assertTrue(result["status"])
@@ -126,19 +126,22 @@ class StatisticsContractTests(unittest.TestCase):
         self.assertEqual(result["summary"]["unique_clients"], 1)
         self.assertEqual(result["window"]["start"], "2026-10-21T00:00:00+08:00")
 
-    def test_combined_fields_are_raw_json_with_explicit_unavailable_latency(self):
+    def test_public_samples_remove_query_secrets_and_raw_request_fields(self):
         self.write_log("site&example.log", [self.line(
             uri='/<img>?x=1&y=2', status=503, ua='<script>&"quoted"'.replace('"', r'\x22'),
             referer="https://example.test/?a=1&b=<x>", protocol="HTTP/2.0",
         )])
         result = self.service().build()
         row = result["recent_access"][0]
-        self.assertEqual(row["uri"], '/<img>?x=1&y=2')
+        self.assertEqual(row["uri"], '/<img>')
         self.assertEqual(row["site"], "site&example")
         self.assertEqual(row["protocol"], "HTTP/2.0")
         self.assertIsNone(row["request_time"])
-        self.assertEqual(row["user_agent"], '<script>&"quoted"')
-        self.assertEqual(result["top_uris"][0], {"uri": '/<img>?x=1&y=2', "count": 1})
+        self.assertEqual(row["referer"], "https://example.test/")
+        self.assertNotIn("user_agent", row)
+        self.assertNotIn("raw", row)
+        self.assertEqual(result["top_uris"][0], {"uri": '/<img>', "count": 1})
+        self.assertEqual(result["referers"][0], {"referer": "https://example.test/", "count": 1})
         self.assertNotIn("uv", result["summary"])
         self.assertNotIn("latency", result["summary"])
         self.assertEqual(json.loads(json.dumps(result))["recent_access"][0], row)
@@ -173,7 +176,7 @@ class StatisticsContractTests(unittest.TestCase):
     def test_nginx_hex_escaped_utf8_is_decoded_as_text_not_mojibake(self):
         self.write_log("one.example.log", [self.line(ua=r"agent/\xE4\xB8\xAD\xE6\x96\x87")])
         result = self.service().build()
-        self.assertEqual(result["recent_access"][0]["user_agent"], "agent/中文")
+        self.assertNotIn("user_agent", result["recent_access"][0])
 
     def test_rotations_merge_without_mtime_shortcut_and_site_filter_is_exact(self):
         for name in ("one.example.log", "one.example.ssl.log.1", "one.example.log.2.gz",

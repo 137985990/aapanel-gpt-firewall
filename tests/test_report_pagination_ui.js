@@ -274,14 +274,17 @@ for (const change of ['page', 'leave', 'destroy']) test('history: ' + change + '
   assert.equal(h.downloads.length, 0);
 });
 
-test('search: request summary says it is not raw HTTP and escapes the stored log', () => {
+test('search: request summary says it is not raw HTTP and escapes structured fields', () => {
   const h = harness(); h.open('search'); latest(h, views.search).resolve(payload());
   h.fire('.report_http_detail', 'click', { 'data-index': '0' });
-  h.of('get_report_http_detail').at(-1).resolve({ data: { uri: '<img src=x>', offset: 0 }, raw: '<script>bad</script>' });
+  h.of('get_report_http_detail').at(-1).resolve({
+    data: { uri: '<img src=x>', rule: '<script>bad</script>', offset: 0 }
+  });
   const dialog = h.dialogs.at(-1);
   assert.equal(dialog.title, '\u8bf7\u6c42\u6458\u8981');
   assert.match(dialog.content, /\u975e\u5b8c\u6574 HTTP \u539f\u6587/);
-  assert.match(dialog.content, /&lt;script&gt;/); assert.doesNotMatch(dialog.content, /<script>|<img/);
+  assert.match(dialog.content, /&lt;script&gt;bad&lt;\/script&gt;/);
+  assert.doesNotMatch(dialog.content, /<script>|<img/);
 });
 
 test('search: changed filters invalidate a pending summary dialog', () => {
@@ -401,8 +404,10 @@ for (const [view, v] of Object.entries(views)) test(view + ': backend escaped fi
 test('request summary decodes backend entities once then safely escapes markup', () => {
   const h = harness(); h.open('search'); latest(h, views.search).resolve(payload());
   h.waf.show_report_http_detail({site: 'fixture.example', date: '2026-10-26', offset: 0});
-  h.of('get_report_http_detail').at(-1).resolve({status: true, data: {uri: '/&lt;img&gt;?x=1&amp;y=2'},
-    raw: '[&quot;&lt;script&gt;&quot;]'});
+  h.of('get_report_http_detail').at(-1).resolve({status: true, data: {
+    uri: '/&lt;img&gt;?x=1&amp;y=2',
+    rule: '[&quot;&lt;script&gt;&quot;]'
+  }});
   const content = h.dialogs.at(-1).content;
   assert.ok(content.includes('/&lt;img&gt;?x=1&amp;y=2'));
   assert.ok(content.includes('[&quot;&lt;script&gt;&quot;]'));

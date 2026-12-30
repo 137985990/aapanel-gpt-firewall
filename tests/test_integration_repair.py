@@ -127,6 +127,8 @@ class IntegrationRepairTest(unittest.TestCase):
     def test_existing_file_and_foreign_lua_are_never_overwritten(self):
         for body in ('http { init_by_lua_file /other.lua; }',
                      'http { access_by_lua_block { local x = 1 } }',
+                     'http { log_by_lua_file /other.lua; include /www/server/panel/vhost/nginx/*.conf; }',
+                     'http { log_by_lua_block { local x = 1 } include /www/server/panel/vhost/nginx/*.conf; }',
                      'http { lua_shared_dict free_waf 1m; }',
                      'http { server {} }'):
             self.body = body
@@ -311,6 +313,7 @@ class IntegrationRepairTest(unittest.TestCase):
     def test_health_listener_overrides_inherited_connection_closing_defaults(self):
         self.assertIn(b'keepalive_timeout 5s;', self.service.INCLUDE)
         self.assertIn(b'keepalive_requests 100;', self.service.INCLUDE)
+        self.assertIn(b'log_by_lua_block { if ban_404_accumulate then ban_404_accumulate() end }', self.service.INCLUDE)
 
     def legacy_include(self):
         original = self.service.LEGACY_INCLUDE

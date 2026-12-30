@@ -179,6 +179,13 @@ class LuaPolicyTest(unittest.TestCase):
         self.assertIn("is_scan_like_404_path(current_uri)", body)
         self.assertIn("cnt >= 80", body)
 
+    def test_login_failure_guard_runs_before_the_404_only_gate(self):
+        body = self._function_body("ban_404_accumulate")
+        self.assertLess(
+            body.index("login_failure_guard()"),
+            body.index("if tostring(status) ~= \"404\" and type(pending) ~= 'table' then return false end"),
+        )
+
     def test_scan_like_404_path_is_narrow(self):
         body = self._function_body("is_scan_like_404_path")
         self.assertIn("wp-admin", body)

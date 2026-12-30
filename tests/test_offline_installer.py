@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 
 PLUGIN_SOURCE = Path(__file__).resolve().parents[1]
@@ -111,12 +112,57 @@ class PublishedSourceFingerprintTest(unittest.TestCase):
                 ('0.1.13', '16305a27aae3f912e2c31a4828c3a3fb075ccc9115aea51232e62774f647dada'),
                 ('0.1.14', 'bf0c2913ada5bfbd791e8e8921c6955ba7d43378ea851d2e953e66522e779271'),
                 ('0.1.15', '18b2fa4fb466c55ad28d36cef0f23fe1619affea69845c58bdfaccfe6c349920'),
-                ('0.1.16', 'fd7e9738c0f5067bbe8c4ecf95cb0689bbb2f3c7bbfd9bd65aa6d446b8242ab6')):
+            ('0.1.16', 'fd7e9738c0f5067bbe8c4ecf95cb0689bbb2f3c7bbfd9bd65aa6d446b8242ab6'),
+            ('0.1.18', 'c889f2bf8d2339190196af0d31e8083e269a4420b3f2af349bdc9d8b82c039b5'),
+            ('0.1.19', 'd2b5871637ec6b9dd079968a68e0498e7b340b7956f50bdb5927fa5067c49830')):
             with self.subTest(version=version):
                 self.assertIn(digest, fingerprints)
         # Exact init.lua digest from the deployed v0.1.17 package.
         self.assertIn('0e76a60a773ff274e04915528581e1674ac3f15c1c73fe75001bb415bc3a0e4d',
                       fingerprints)
+
+    def test_manual_site_ban_backup_rejects_replacement_between_read_and_identity_check(self):
+        source = (PLUGIN_SOURCE / 'install.sh').read_text(encoding='utf-8')
+        helper = ast.parse(source.split("<<'PY'\n", 1)[1].split('\nPY\n', 1)[0])
+        selected = [
+            node for node in helper.body
+            if (isinstance(node, (ast.ClassDef, ast.FunctionDef))
+                and getattr(node, 'name', '') in {
+                    'CheckError', 'sync_directory', 'save_journal', 'backup_manual_site_bans'
+                })
+        ]
+        module = ast.Module(body=selected, type_ignores=[])
+        context = dict(
+            os=os, stat=stat, hashlib=hashlib, tempfile=tempfile, json=json, Path=Path,
+            resources={'manual_site_bans.json', 'manual_site_bans.json.lock', 'runtime_directory'},
+        )
+        exec(compile(module, '<installer-helper>', 'exec'), context)
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory) / 'runtime'
+            runtime.mkdir()
+            backup = runtime / '.gpt-firewall-backup.race'
+            backup.mkdir()
+            target = runtime / 'manual_site_bans.json'
+            replacement = runtime / 'replacement.json'
+            original = b'{"version":1,"revision":"' + b'a' * 32 + b'","entries":[]}\n'
+            target.write_bytes(original)
+            replacement.write_bytes(b'operator replacement\n')
+            original_lstat = Path.lstat
+            calls = [0]
+
+            def replace_on_identity_check(path):
+                if path == target:
+                    calls[0] += 1
+                    if calls[0] == 2:
+                        os.replace(str(replacement), str(target))
+                return original_lstat(path)
+
+            with mock.patch.object(Path, 'lstat', new=replace_on_identity_check):
+                with self.assertRaises(context['CheckError']) as failure:
+                    context['backup_manual_site_bans'](runtime, backup)
+            self.assertEqual(failure.exception.code, 'migration_conflict')
+            self.assertEqual(target.read_bytes(), b'operator replacement\n')
+            self.assertFalse((backup / 'manual_site_bans.json').exists())
 
 
 MOCK_NGINX = r'''#!/bin/bash
@@ -176,7 +222,7 @@ class OfflineInstallerTest(unittest.TestCase):
             self.write(self.plugin / name, "# imported backend; prior version unavailable\n")
         shutil.copyfile(str(PLUGIN_SOURCE / 'ban_store.py'), str(self.plugin / 'ban_store.py'))
         self.write(self.plugin / "index.html", "<html>already imported UI</html>\n")
-        self.write_json(self.plugin / "info.json", {"name": "free_waf", "versions": "0.1.19"})
+        self.write_json(self.plugin / "info.json", {"name": "free_waf", "versions": "0.1.20"})
         self.write_json(self.plugin / "rule.json", ["scanner_signature"])
         self.write(self.runtime / "init.lua", OLD_LUA)
         self.write(self.runtime / "waf.lua", "run_btwaf()\n")
@@ -281,7 +327,7 @@ class OfflineInstallerTest(unittest.TestCase):
         self.assertEqual((self.plugin / "free_waf_main.py").read_bytes(), backend)
         status = self.status()
         self.assertEqual(status["status"], "success")
-        self.assertEqual(status["version"], "0.1.19")
+        self.assertEqual(status["version"], "0.1.20")
         self.assertEqual(status["plugin_name"], "free_waf")
         self.assertTrue(status["waf_active"])
         self.assertTrue(status["runtime_changed"])
@@ -292,6 +338,107 @@ class OfflineInstallerTest(unittest.TestCase):
         self.assertEqual(backups[0].read_text(encoding="utf-8"), OLD_LUA)
         self.assertEqual(len([c for c in self.calls() if "-s reload" in c]), 1)
         self.assertGreaterEqual(len([c for c in self.calls() if c.startswith("-t ")]), 2)
+
+    def test_manual_site_ban_snapshot_and_lock_are_backed_up_exactly(self):
+        snapshot = b'{"version":1,"revision":"' + b'a' * 32 + b'","entries":[]}\n'
+        lock = b'manual-lock-fixture\n'
+        self.write(self.runtime / 'manual_site_bans.json', snapshot.decode())
+        (self.runtime / 'manual_site_bans.json.lock').write_bytes(lock)
+        identities = [
+            (self.runtime / name).stat().st_ino
+            for name in ('manual_site_bans.json', 'manual_site_bans.json.lock')
+        ]
+        before = self.state_snapshot()
+
+        result = self.run_installer()
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.state_snapshot(), before)
+        status = self.status()
+        self.assertIsInstance(status.get('manual_site_ban_backup'), str)
+        backup = self.runtime / status['manual_site_ban_backup']
+        self.assertEqual((backup / 'manual_site_bans.json').read_bytes(), snapshot)
+        self.assertEqual((backup / 'manual_site_bans.json.lock').read_bytes(), lock)
+        manifest = json.loads((backup / 'manual_site_bans.manifest.json').read_text())
+        self.assertEqual(manifest['version'], 1)
+        self.assertEqual(manifest['files']['manual_site_bans.json']['bytes'], len(snapshot))
+        self.assertEqual(manifest['files']['manual_site_bans.json.lock']['bytes'], len(lock))
+        self.assertEqual(
+            manifest['files']['manual_site_bans.json']['sha256'],
+            hashlib.sha256(snapshot).hexdigest(),
+        )
+        self.assertEqual(
+            manifest['files']['manual_site_bans.json.lock']['sha256'],
+            hashlib.sha256(lock).hexdigest(),
+        )
+        self.assertEqual(
+            identities,
+            [
+                (self.runtime / name).stat().st_ino
+                for name in ('manual_site_bans.json', 'manual_site_bans.json.lock')
+            ],
+        )
+
+    def test_missing_manual_site_ban_snapshot_is_not_created(self):
+        result = self.run_installer()
+
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse((self.runtime / 'manual_site_bans.json').exists())
+        self.assertFalse((self.runtime / 'manual_site_bans.json.lock').exists())
+        backup = self.runtime / self.status()['manual_site_ban_backup']
+        manifest = json.loads((backup / 'manual_site_bans.manifest.json').read_text())
+        self.assertEqual(manifest['files'], {
+            'manual_site_bans.json': {'existed': False},
+            'manual_site_bans.json.lock': {'existed': False},
+        })
+
+    def test_oversized_manual_site_ban_snapshot_stops_before_runtime_replace(self):
+        body = b'x' * (1024 * 1024 + 1)
+        (self.runtime / 'manual_site_bans.json').write_bytes(body)
+        result = self.run_installer()
+
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.status()['status'], 'failed')
+        self.assertEqual(self.status()['diagnostic_code'], 'storage_permissions')
+        self.assertEqual(self.status()['diagnostic_resource'], 'manual_site_bans.json')
+        self.assertEqual((self.runtime / 'manual_site_bans.json').read_bytes(), body)
+        self.assertEqual((self.runtime / 'init.lua').read_text(), OLD_LUA)
+        self.assertFalse(any('-s reload' in call for call in self.calls()))
+        self.assertTrue(list(self.runtime.glob('.gpt-firewall-backup.*/manual_site_bans.manifest.json')) == [])
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX symlink behavior is required')
+    def test_manual_site_ban_symlinks_stop_before_runtime_replace(self):
+        for name in ('manual_site_bans.json', 'manual_site_bans.json.lock'):
+            with self.subTest(name=name):
+                target = self.runtime / name
+                victim = self.runtime / ('.' + name + '.victim')
+                body = b'{"version":1,"revision":"' + b'b' * 32 + b'","entries":[]}\n'
+                victim.write_bytes(body)
+                target.symlink_to(victim.name)
+                before = self.state_snapshot()
+                result = self.run_installer()
+                self.assert_failed_without_runtime_change(result, before)
+                self.assertEqual(self.status()['diagnostic_code'], 'unsafe_resource')
+                self.assertTrue(target.is_symlink())
+                target.unlink()
+                victim.unlink()
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX hard-link behavior is required')
+    def test_manual_site_ban_hardlinks_stop_before_runtime_replace(self):
+        for name in ('manual_site_bans.json', 'manual_site_bans.json.lock'):
+            with self.subTest(name=name):
+                target = self.runtime / name
+                peer = self.runtime / ('.' + name + '.peer')
+                body = b'{"version":1,"revision":"' + b'c' * 32 + b'","entries":[]}\n'
+                target.write_bytes(body)
+                os.link(str(target), str(peer))
+                before = self.state_snapshot()
+                result = self.run_installer()
+                self.assert_failed_without_runtime_change(result, before)
+                self.assertEqual(self.status()['diagnostic_code'], 'unsafe_resource')
+                self.assertEqual(target.stat().st_ino, peer.stat().st_ino)
+                target.unlink()
+                peer.unlink()
 
     def test_repeat_empty_seed_ignores_logs_and_does_not_create_legacy_files(self):
         self.write(self.runtime / 'drop_ip.log', repeat_snapshot().decode())
@@ -530,7 +677,7 @@ class OfflineInstallerTest(unittest.TestCase):
                 self.assertFalse(self.calls())
 
     def test_wrong_package_identity_is_rejected(self):
-        self.write_json(self.plugin / "info.json", {"name": "gpt_firewall", "versions": "0.1.19"})
+        self.write_json(self.plugin / "info.json", {"name": "gpt_firewall", "versions": "0.1.20"})
         self.assert_failed_without_runtime_change(self.run_installer(), self.state_snapshot())
 
     def test_wrong_package_version_is_rejected(self):

@@ -18,9 +18,10 @@ import zlib
 from collections import Counter
 from contextlib import closing, contextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 
-PLUGIN_VERSION = "0.1.19"
+PLUGIN_VERSION = "0.1.20"
 
 _DEFAULT_BUDGETS = {
     "max_bytes": 32 * 1024 * 1024, "max_seconds": 10.0,
@@ -143,6 +144,76 @@ def _unescape(value):
     binary = _ESCAPE.sub(lambda m: bytes([int(m[1][1:], 16)]) if m[1].startswith(b"x") else m[1],
                          value.encode("utf-8"))
     return binary.decode("utf-8", errors="replace")
+
+
+def _public_path(value):
+    text = str(value or "")
+    try:
+        parsed = urlsplit(text)
+        if parsed.scheme or parsed.netloc:
+            text = parsed.path
+    except ValueError:
+        pass
+    text = text.split("?", 1)[0].split("#", 1)[0]
+    if not text:
+        return "/"
+    if not text.startswith("/"):
+        text = "/" + text
+    return text[:2048]
+
+
+def _public_referer(value):
+    text = str(value or "")
+    if text in ("", "-"):
+        return ""
+    try:
+        parsed = urlsplit(text)
+        if parsed.scheme and parsed.hostname:
+            host = parsed.hostname
+            try:
+                port = parsed.port
+            except ValueError:
+                port = None
+            if port and not ((parsed.scheme.lower() == "http" and port == 80)
+                             or (parsed.scheme.lower() == "https" and port == 443)):
+                host += ":" + str(port)
+            return (parsed.scheme.lower() + "://" + host + _public_path(parsed.path))
+    except ValueError:
+        pass
+    return _public_path(text)
+
+
+def _public_access_row(row):
+    dimensions = _client_dimensions(row.get("user_agent", ""))
+    return {
+        "time": row.get("time", ""),
+        "time_ts": row.get("time_ts"),
+        "ip": row.get("ip", ""),
+        "method": row.get("method", ""),
+        "uri": _public_path(row.get("uri", "")),
+        "protocol": row.get("protocol", ""),
+        "status": row.get("status"),
+        "bytes": row.get("bytes", 0),
+        "request_time": row.get("request_time"),
+        "referer": _public_referer(row.get("referer", "")),
+        "site": row.get("site", ""),
+        "browser": dimensions[0],
+        "operating_system": dimensions[1],
+        "device": dimensions[2],
+        "spider": _spider(row.get("user_agent", "")),
+    }
+
+
+def _public_diagnostic_row(row):
+    return {
+        "time": row.get("time", ""),
+        "time_ts": row.get("time_ts"),
+        "level": row.get("level", ""),
+        "client": row.get("client", ""),
+        "server": row.get("server", ""),
+        "request": _public_path(row.get("request", "")),
+        "site": row.get("site", ""),
+    }
 
 
 def _parse_access(line):
@@ -871,6 +942,8 @@ class StatisticsService:
             if diagnostic:
                 _sample(diagnostic_heap, row["time_ts"], sequence, row, 120)
                 continue
+            row["uri"] = _public_path(row.get("uri", ""))
+            row["referer"] = _public_referer(row.get("referer", ""))
             if summary["days"] == 1:
                 index = int((row["time_ts"] - start.timestamp()) // 3600)
             else:
@@ -954,7 +1027,8 @@ class StatisticsService:
         report['geography'] = _visitor_geography(report, geography_activity, profiles)
         for key, heap in (("recent_access", access_heap), ("recent_errors", error_heap),
                           ("server_errors", diagnostic_heap)):
-            report[key] = [item[2] for item in sorted(heap, reverse=True)]
+            public_row = _public_diagnostic_row if key == "server_errors" else _public_access_row
+            report[key] = [public_row(item[2]) for item in sorted(heap, reverse=True)]
         coverage = report["coverage"]
         if coverage["invalid_lines"]:
             coverage["reasons"].append("invalid_lines")

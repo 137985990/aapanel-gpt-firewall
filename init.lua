@@ -330,11 +330,24 @@ function manual_site_ban_load(policy_signature)
 	elseif checked and body then
 		value,err=manual_site_ban_decode(body)
 	end
-	manual_site_ban_state={valid=value ~= nil,snapshot=value,by_site={},policy_signature=policy_signature}
 	if not value then
+		local previous=manual_site_ban_state
+		if previous and previous.valid and previous.snapshot then
+			-- Keep the last-good bytes for diagnostics only.  Never keep its
+			-- execution index after a reload/read failure: an operator may have
+			-- removed or expired a ban since the previous worker loaded it.
+			manual_site_ban_state={valid=false,snapshot=previous.snapshot,by_site={},
+				policy_signature=policy_signature,unavailable=true,error=err or 'read_failed',
+				last_good_revision=previous.snapshot.revision}
+		else
+			manual_site_ban_state={valid=false,snapshot=nil,by_site={},policy_signature=policy_signature,
+				unavailable=true,error=err or 'read_failed'}
+		end
 		if ngx.log then ngx.log(ngx.WARN,'GPT Firewall manual site-ban snapshot unavailable: ' .. tostring(err or 'read_failed')) end
 		return false
 	end
+	manual_site_ban_state={valid=true,snapshot=value,by_site={},policy_signature=policy_signature,
+		unavailable=false,error=nil}
 	for _,row in ipairs(value.entries) do
 		manual_site_ban_state.by_site[row.site]=manual_site_ban_state.by_site[row.site] or {}
 		manual_site_ban_state.by_site[row.site][row.ip]=row
@@ -362,6 +375,7 @@ end
 function get_manual_site_bans()
 	local state=manual_site_ban_state
 	return {status=state.valid,valid=state.valid,policy_signature=state.policy_signature,
+		unavailable=state.unavailable == true,
 		revision=state.valid and state.snapshot.revision or json.null,
 		entries=state.valid and state.snapshot.entries or json.null}
 end
@@ -476,19 +490,31 @@ function repeat_ban_snapshot(force)
 	local cache = repeat_ban_cache
 	if not force and now-(cache.checked_at or 0) < 10 then
 		if cache.snapshot and (not revision or revision == cache.snapshot.revision) then return cache.snapshot end
-		if cache.error and revision == cache.error_revision then return nil,cache.error end
+		if cache.error and revision == cache.error_revision then
+			if cache.snapshot and cache.by_site then return cache.snapshot,cache.error end
+			return nil,cache.error
+		end
 	end
 	local body,err = repeat_ban_read_body(cpath .. '.repeat-bans/repeat_bans.json')
 	local snapshot
 	if body then snapshot,err = repeat_ban_decode_snapshot(body) end
 	cache.checked_at,cache.error,cache.error_revision = now,err,revision
-	if not snapshot then cache.snapshot,cache.by_site = nil,nil; return nil,err end
+	if not snapshot then
+		if cache.snapshot and cache.by_site then
+			cache.stale=true
+			cache.error=err
+			return cache.snapshot,err
+		end
+		cache.snapshot,cache.by_site = nil,nil
+		cache.stale=true
+		return nil,err
+	end
 	local by_site = {}
 	for _,row in ipairs(snapshot.bans) do
 		by_site[row.site] = by_site[row.site] or {}
 		by_site[row.site][row.ip] = row
 	end
-	cache.snapshot,cache.by_site = snapshot,by_site
+	cache.snapshot,cache.by_site,cache.stale,cache.error = snapshot,by_site,false,nil
 	shared:safe_add('repeat:v1:revision',snapshot.revision)
 	return snapshot
 end
@@ -714,7 +740,7 @@ function repeat_ban_event(site, client_ip, seconds, reason, path)
 	local ok,result = pcall(function()
 		local shared,now = ngx.shared.free_waf,ngx.time()
 		local snapshot,err = repeat_ban_snapshot(true)
-		if not snapshot then repeat_ban_warning(err); return false end
+		if not snapshot or repeat_ban_cache.stale then repeat_ban_warning(err or 'snapshot_stale'); return false end
 		for _,row in ipairs(snapshot.bans) do
 			if row.site == site and row.ip == client_ip and row.expires_at > now then return false end
 		end
@@ -766,6 +792,7 @@ end
 function repeat_ban_rows(site)
 	local snapshot,err = repeat_ban_snapshot(false)
 	if not snapshot then return nil,err end
+	if repeat_ban_cache.stale then return nil,err or 'snapshot_stale' end
 	local rows,now = {},ngx.time()
 	for _,row in ipairs(snapshot.bans) do
 		if row.expires_at > now and (not site or row.site == site) then rows[#rows+1] = row end
@@ -779,6 +806,7 @@ function repeat_ban_guard(check_only)
 	if not client_ip then return false end
 	local snapshot,err = repeat_ban_snapshot(false)
 	if not snapshot then repeat_ban_warning(err); return false end
+	if repeat_ban_cache.stale then repeat_ban_warning(err or 'snapshot_stale'); return false end
 	local entries = repeat_ban_cache.by_site[server_name]
 	local row = entries and entries[client_ip]
 	if row and row.expires_at > ngx.time() then
@@ -798,6 +826,7 @@ function repeat_ban_clear(target_ips, site, reset_counts, expected_revision)
 	if not enabled then
 		local snapshot,err = repeat_ban_snapshot(true)
 		if not snapshot then repeat_ban_warning(err); return false end
+		if repeat_ban_cache.stale then repeat_ban_warning(err or 'snapshot_stale'); return false end
 		local has_state = #snapshot.bans > 0
 		if not has_state then
 			for _,key in ipairs(ngx.shared.free_waf:get_keys(0)) do
@@ -811,7 +840,7 @@ function repeat_ban_clear(target_ips, site, reset_counts, expected_revision)
 	if not owner then repeat_ban_warning(lock_error); return false end
 	local ok,result = pcall(function()
 		local snapshot = repeat_ban_snapshot(true)
-		if not snapshot then return false end
+		if not snapshot or repeat_ban_cache.stale then return false end
 		if expected_revision and snapshot.revision ~= expected_revision then return false end
 		local bans,changed,now = {},false,ngx.time()
 		for _,row in ipairs(snapshot.bans) do
@@ -2607,7 +2636,8 @@ end
 function get_active_bans_runtime()
 	local rows,now={},ngx.time()
 	local coverage={partial=false,range_entries=0,sources={cc=true,legacy=true,registration_abuse=true,ip_black=true,
-		manual_site_bans=manual_site_ban_state.valid==true,repeat_bans=repeat_ban_cache.snapshot~=nil}}
+		manual_site_bans=manual_site_ban_state.valid==true,
+		repeat_bans=repeat_ban_cache.snapshot~=nil and not repeat_ban_cache.stale}}
 	local global_enabled,registration_owners,retry_thresholds=false,{},{config.retry}
 	local site_count=0
 	for name,current in pairs(site_config) do
@@ -2705,7 +2735,7 @@ function get_active_bans_runtime()
 	else coverage.partial=true end
 	-- Observe cached enforcement only: repeat_ban_snapshot/rows can initialize shared state.
 	local repeat_snapshot=repeat_ban_cache.snapshot
-	if repeat_snapshot then
+	if repeat_snapshot and not repeat_ban_cache.stale then
 		for _,record in ipairs(repeat_snapshot.bans) do
 			add('repeat_bans',record.site,record.ip,record.expires_at,record.started_at,record,nil,nil,nil,repeat_snapshot.revision)
 		end
@@ -2770,7 +2800,7 @@ function min_route()
 	if ngx.var.server_name == 'gpt-firewall-health.invalid' then
 		local nonce = string.match(uri or '', '^/_gpt_firewall_health/([0-9a-f]+)$')
 		if nonce and #nonce == 32 then
-			return_message(200, {product='aapanel GPT Firewall', version='0.1.19',
+			return_message(200, {product='aapanel GPT Firewall', version='0.1.20',
 				nonce=nonce, worker_pid=ngx.worker.pid()})
 		else
 			ngx.exit(404)
@@ -2876,7 +2906,6 @@ function ban_404_accumulate()
 	state.scan_abuse_pending = nil
 	local ok,result = pcall(function()
 		local status = ngx.var.status
-		if tostring(status) ~= "404" and type(pending) ~= 'table' then return false end
 		local site_name = ngx.var.server_name or ''
 		if config['compatibility_profile'] == 'bt-free-waf-8.4' and type(config['site_aliases']) == 'table' then
 			local canonical = config['site_aliases'][site_name]
@@ -2919,7 +2948,10 @@ function ban_404_accumulate()
 		request_uri = ngx.var.request_uri or current_uri
 		uri = ngx.unescape_uri(current_uri)
 		retry = (site and site['retry']) or config['retry'] or 6
-		login_failure_guard()
+		if ip_white() or user_agent_white() or url_white() then return false end
+		local login_banned = login_failure_guard()
+		if login_banned then return true end
+		if tostring(status) ~= "404" and type(pending) ~= 'table' then return false end
 		if ip_white() or user_agent_white() or url_white() then return false end
 		-- Log phase cannot send a response; existing bans must not become new events.
 		if manual_site_ban_guard(true) or repeat_ban_guard(true) or drop(true) or ip_black(true) then return false end

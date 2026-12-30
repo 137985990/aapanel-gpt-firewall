@@ -62,6 +62,7 @@ resources = {
     'cn.json', 'ip_black.json', 'ip_white.json', 'url_white.json', 'url_black.json',
     'user_agent_white.json', 'user_agent.json', 'header.json', 'post.json', 'cookie.json',
     'args.json', 'url.json', 'head_white.json', 'response_template', 'runtime_directory', 'domains.json',
+    'manual_site_bans.json', 'manual_site_bans.json.lock',
 }
 
 class CheckError(ValueError):
@@ -227,6 +228,70 @@ def fingerprint(path):
             raise ValueError('运行文件不是独占普通文件')
         return dict(dev=info.st_dev, ino=info.st_ino, sha256=hashlib.sha256(stream.read()).hexdigest())
 
+def backup_manual_site_bans(runtime, backup):
+    """Copy existing manual-ban state without creating or interpreting it."""
+    if (backup.parent != runtime or not backup.name.startswith('.gpt-firewall-backup.')
+            or backup.is_symlink() or not backup.is_dir()):
+        raise CheckError('unsafe_resource', '人工封禁备份目录不安全，未更新运行文件', 'runtime_directory')
+    for parent in (runtime,) + tuple(runtime.parents):
+        if parent.is_symlink():
+            raise CheckError('unsafe_resource', '人工封禁运行路径包含符号链接，未更新运行文件',
+                             'manual_site_bans.json')
+
+    entries = {}
+    for name, limit in (('manual_site_bans.json', 1024 * 1024),
+                        ('manual_site_bans.json.lock', 64 * 1024)):
+        source = runtime / name
+        if not os.path.lexists(source):
+            entries[name] = dict(existed=False)
+            continue
+        if source.is_symlink():
+            raise CheckError('unsafe_resource', '人工封禁快照或锁不能是符号链接，未更新运行文件', name)
+        try:
+            descriptor = os.open(str(source), os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
+                                | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
+        except FileNotFoundError:
+            raise CheckError('migration_conflict', '人工封禁快照在备份期间消失，未更新运行文件', name)
+        try:
+            with os.fdopen(descriptor, 'rb') as stream:
+                descriptor = None
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise CheckError('unsafe_resource', '人工封禁快照或锁不是独占普通文件，未更新运行文件', name)
+                body = stream.read(limit + 1)
+                if len(body) > limit:
+                    raise CheckError('storage_permissions', '人工封禁快照超过容量上限，未更新运行文件', name)
+            current = source.lstat()
+            if ((current.st_dev, current.st_ino, current.st_nlink, current.st_size) !=
+                    (info.st_dev, info.st_ino, info.st_nlink, len(body))):
+                raise CheckError('migration_conflict', '人工封禁快照在备份期间发生变化，未更新运行文件', name)
+        finally:
+            if descriptor is not None:
+                os.close(descriptor)
+
+        fd, temporary = tempfile.mkstemp(prefix='.manual-ban-backup-', dir=str(backup))
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                fd = None
+                stream.write(body)
+                stream.flush()
+                if os.name == 'posix':
+                    os.fchmod(stream.fileno(), 0o600)
+                os.fsync(stream.fileno())
+            target = backup / name
+            os.replace(temporary, target)
+            temporary = None
+            if target.read_bytes() != body:
+                raise OSError('人工封禁快照备份回读失败')
+            entries[name] = dict(existed=True, bytes=len(body),
+                                 sha256=hashlib.sha256(body).hexdigest())
+        finally:
+            if fd is not None:
+                os.close(fd)
+            if temporary is not None and os.path.exists(temporary):
+                os.unlink(temporary)
+    save_journal(backup / 'manual_site_bans.manifest.json', dict(version=1, files=entries))
+
 # Pin the inspected original runtime, not a vendor name or a forgeable version label.
 DOMESTIC_LUA_SHA256 = 'ad3c6b78342859fd9f5fa93a50d4cda2176a16ae832580ffe9c3819a47d4e873'
 DOMESTIC_PROFILE = 'bt-free-waf-8.4'
@@ -247,6 +312,8 @@ KNOWN_COMMUNITY_LUA_SHA256 = frozenset({
     'fa409a492eb91ae7a214dca95e39fe8ee06e9e30a290bf057fce95d7b44df806',
     'acecd6c0bca489dd98fb70efd4b8eeedb8752880cd522fb120f0a96c73460909',
     '0e76a60a773ff274e04915528581e1674ac3f15c1c73fe75001bb415bc3a0e4d',
+    'c889f2bf8d2339190196af0d31e8083e269a4420b3f2af349bdc9d8b82c039b5',
+    'd2b5871637ec6b9dd079968a68e0498e7b340b7956f50bdb5927fa5067c49830',
 })
 
 def source_profile(runtime):
@@ -716,6 +783,11 @@ try:
                     (info.st_dev, info.st_ino) != (linked.st_dev, linked.st_ino)):
                 raise CheckError('migration_conflict', '配置锁身份不安全，未迁移')
         finally: os.close(descriptor)
+    elif mode == 'backup_manual_site_bans':
+        owner()
+        runtime = mapped('/www/server/free_waf')
+        backup = Path(args[0])
+        backup_manual_site_bans(runtime, backup)
     elif mode == 'prepare_storage':
         owner()
         runtime = mapped('/www/server/free_waf')
@@ -982,13 +1054,16 @@ try:
         target = plugin / 'install-status.json'
         if target.is_symlink():
             raise ValueError('安装状态文件路径不安全')
-        data = dict(product='aapanel GPT Firewall', version='0.1.19', plugin_name='free_waf',
+        data = dict(product='aapanel GPT Firewall', version='0.1.20', plugin_name='free_waf',
                     status=outcome, operation=operation, stage=stage, message=message,
                     task_id=identity['task_id'],
                     runtime_write=json.loads(os.environ.get('GPT_FIREWALL_RUNTIME_WRITE') or 'null'),
                     runtime_backup_sha256=json.loads(os.environ.get('GPT_FIREWALL_RUNTIME_BACKUP') or '{}').get('sha256'),
                     runtime_changed=changed == 'true', waf_active=loaded == 'true',
                     rollback=rollback, runtime_backup=backup or None,
+                    manual_site_ban_backup=(Path(backup).name
+                                           if backup and (Path(backup) / 'manual_site_bans.manifest.json').is_file()
+                                           else None),
                     source_profile=os.environ.get('GPT_FIREWALL_SOURCE_PROFILE', 'unidentified'),
                     data_rollback=os.environ.get('GPT_FIREWALL_DATA_ROLLBACK', 'not_needed'),
                     data_migration_backup=Path(backup).name if backup and os.environ.get('GPT_FIREWALL_SOURCE_PROFILE') == DOMESTIC_PROFILE else None,
@@ -1032,8 +1107,8 @@ try:
                          'website_statistics.py', 'update_service.py', 'index.html', 'info.json', 'rule.json'):
                 file(plugin / name)
             info = load(plugin / 'info.json', dict)
-            if info.get('name') != 'free_waf' or info.get('versions') != '0.1.19':
-                raise CheckError('package_identity', '需要内部标识为 free_waf、版本为 0.1.19 的兼容升级包', 'info.json')
+            if info.get('name') != 'free_waf' or info.get('versions') != '0.1.20':
+                raise CheckError('package_identity', '需要内部标识为 free_waf、版本为 0.1.20 的兼容升级包', 'info.json')
             load(plugin / 'rule.json', list)
             for name in ('init.lua', 'waf.lua', 'drop_ip.log'):
                 path = runtime / name
@@ -1094,7 +1169,7 @@ try:
         raise ValueError('未知的安装器辅助操作')
 except Exception as error:
     print('离线兼容预检或状态记录失败：' + str(error), file=sys.stderr)
-    if mode in ('preflight', 'active', 'prepare_storage'):
+    if mode in ('preflight', 'active', 'prepare_storage', 'backup_manual_site_bans'):
         print(json.dumps({'code': error.code if isinstance(error, CheckError) else 'preflight_failed',
                           'resource': error.resource if isinstance(error, CheckError) else ''}))
     sys.exit(1)
@@ -1229,6 +1304,10 @@ backup=$(mktemp -d "$runtime/.gpt-firewall-backup.XXXXXX")
 GPT_FIREWALL_RUNTIME_BACKUP=$(helper fingerprint "$runtime/init.lua")
 cp -p "$runtime/init.lua" "$backup/init.lua"
 helper fingerprint "$backup/init.lua" "$GPT_FIREWALL_RUNTIME_BACKUP" >/dev/null
+manual_backup_diagnostic=$(helper backup_manual_site_bans "$backup") || {
+    diagnostic=$manual_backup_diagnostic
+    fail '人工封禁快照备份失败；未更新运行文件。' "$diagnostic"
+}
 stage=data_migration
 helper migrate_domestic "$backup" || fail '国内版数据迁移失败；将按本次迁移清单回退，请核查备份。'
 stage=storage_preparation

@@ -117,7 +117,7 @@ function report(extra = {}) {
     recent_access: Array.from({ length: 80 }, (_, i) => ({ time: '2026-10-22 12:00:00', site: 'a<&>.example', ip: '2001:db8::1',
       method: i % 2 ? 'POST' : 'GET', status: i % 3 ? 200 : (i % 2 ? 503 : 404), uri: '/literal[.]?n=' + i, bytes: i, raw: 'GET <raw> & "once"' })),
     recent_errors: Array.from({ length: 120 }, (_, i) => ({ time: '2026-10-22 12:00:00', site: 'a<&>.example', ip: '2001:db8::1', method: 'GET', status: i % 2 ? 503 : 404, uri: '/error-only/' + i, raw: '<http error>' })),
-    server_errors: Array.from({ length: 120 }, (_, i) => ({ time: '2026/10/22 12:00:00', site: 'a<&>.example', client: '2001:db8::1', level: 'error', raw: '<diagnostic> &' + i })),
+    server_errors: Array.from({ length: 120 }, (_, i) => ({ time: '2026/10/22 12:00:00', site: 'a<&>.example', client: '2001:db8::1', level: 'error', request: 'GET /diagnostic-' + i, raw: '<diagnostic> &' + i })),
     ...extra };
 }
 
@@ -187,7 +187,8 @@ if (require.main === module) {
     assert.doesNotMatch(h.$('#website_stats_http_error_table').html(), /<td>200<\/td>|diagnostic/);
     assert.match(h.$('#website_stats_error_page_info').text(), /120/);
     h.fire('.website_stats_sample_next', 'click', { 'data-sample': 'error' });
-    assert.match(h.$('#website_stats_error_table').html(), /&lt;diagnostic&gt; &amp;20/);
+    assert.match(h.$('#website_stats_error_table').html(), /GET \/diagnostic-20/);
+    assert.doesNotMatch(h.$('#website_stats_error_table').html(), /diagnostic&gt;|&lt;diagnostic|&amp;20/);
     h.$('#website_stats_http_error_status').val('503'); h.fire('.website_stats_sample_filter', 'input', { 'data-sample': 'http_error' });
     assert.match(h.$('#website_stats_http_error_page_info').text(), /60/);
     assert.equal(h.stats().length, 1);
@@ -200,11 +201,12 @@ if (require.main === module) {
     assert.match(h.$('#website_stats_status').text(), /今日|自然日/);
     assert.doesNotMatch(h.$('#website_stats_status').text(), /近1日/);
   });
-  test('raw strings are escaped exactly once without mutating the response', () => {
+  test('statistics render only structured fields and ignore raw strings', () => {
     const h = harness(), data = report(), original = JSON.stringify(data);
     h.navigate('statistics'); h.stats().at(-1).resolve(data);
-    assert.match(h.$('#website_stats_access_table').html(), /&lt;raw&gt; &amp; &quot;once&quot;/);
-    assert.doesNotMatch(h.$('#website_stats_access_table').html(), /&amp;lt;raw/);
+    assert.doesNotMatch(h.$('#website_stats_access_table').html(), /raw|once/);
+    assert.match(h.$('#website_stats_error_table').html(), /GET \/diagnostic-/);
+    assert.doesNotMatch(h.$('#website_stats_error_table').html(), /diagnostic&gt;|&lt;diagnostic/);
     assert.equal(JSON.stringify(data), original);
   });
   test('changing report scope clears cached samples and chart before replacement arrives', () => {
@@ -216,9 +218,9 @@ if (require.main === module) {
   });
   test('legacy diagnostics stay diagnostic while HTTP errors fall back to access samples', () => {
     const h = harness(); h.navigate('statistics');
-    h.stats().at(-1).resolve({ status: true, summary: {}, recent_access: [{ status: 404, uri: '/legacy-http' }], recent_errors: [{ raw: '<legacy diagnostic>' }] });
+    h.stats().at(-1).resolve({ status: true, summary: {}, recent_access: [{ status: 404, uri: '/legacy-http' }], recent_errors: [{ request: 'GET /legacy-diagnostic' }] });
     assert.match(h.$('#website_stats_http_error_table').html(), /legacy-http/);
-    assert.match(h.$('#website_stats_error_table').html(), /&lt;legacy diagnostic&gt;/);
+    assert.match(h.$('#website_stats_error_table').html(), /GET \/legacy-diagnostic/);
   });
   test('explicit future/unobserved buckets are gaps, never observed zero points', () => {
     const h = harness(); h.navigate('statistics'); h.stats().at(-1).resolve(report({ trend: [

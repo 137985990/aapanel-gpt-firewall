@@ -50,7 +50,6 @@ class BackendPolicyTest(unittest.TestCase):
         for body in [search_body, detail_body]:
             with self.subTest(body=body[:40]):
                 self.assertIn("free_waf_log", body)
-                self.assertIn("escape", body)
                 for unsafe in [
                     "__write_rule",
                     "__write_config",
@@ -65,6 +64,8 @@ class BackendPolicyTest(unittest.TestCase):
                 ]:
                     with self.subTest(unsafe=unsafe):
                         self.assertNotIn(unsafe, body)
+        self.assertIn("escape", search_body)
+        self.assertIn("__parse_waf_log_row", detail_body)
 
         self.assertIn("siteName", search_body)
         self.assertIn("ruleType", search_body)
@@ -72,7 +73,13 @@ class BackendPolicyTest(unittest.TestCase):
         self.assertIn("json.loads", self._function_body("__merged_waf_rows"))
         self.assertIn("json.loads", detail_body)
         self.assertIn("offset", search_body)
-        self.assertIn("raw", detail_body)
+        self.assertNotIn("raw=", detail_body)
+
+    def test_rule_pass_is_never_written_to_the_operation_log(self):
+        body = self._function_body("add_site_rule")
+        self.assertIn("get.rulePass", body)
+        self.assertNotIn("口令值", body)
+        self.assertNotIn("get.rulePass ]", body)
 
     def test_report_dashboard_summary_is_read_only_and_aggregates_official_report_data(self):
         body = self._function_body("get_report_dashboard_summary")
@@ -143,7 +150,7 @@ class BackendPolicyTest(unittest.TestCase):
         recent_window_body = self._function_body("__iter_recent_window_rows")
         self.assertIn("os.SEEK_END", recent_window_body)
         self.assertNotIn("__read_recent_lines", recent_window_body)
-        self.assertIn('website-statistics-v4-devices', endpoint)
+        self.assertIn('website-statistics-v5-sanitized', endpoint)
         self.assertNotIn("for line in self.__read_recent_lines(path, line_limit):", body)
         self.assertNotIn("for line in self.__iter_log_lines(path):", body)
         self.assertNotIn("for line in self.__read_recent_lines(path, recent_access_limit):", body)
@@ -462,6 +469,7 @@ class BackendPolicyTest(unittest.TestCase):
         ]:
             with self.subTest(unsafe=unsafe):
                 self.assertNotIn(unsafe, body)
+        self.assertIn("不可用", body)
 
     def test_login_failure_policy_is_validated_and_default_disabled(self):
         defaults = self._function_body("__get_login_failure_conf")

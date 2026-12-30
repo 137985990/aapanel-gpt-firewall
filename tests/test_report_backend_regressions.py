@@ -399,6 +399,57 @@ class SafetyBaselineCCRegressionTest(unittest.TestCase):
                     self.assertNotIn('private path', str(result))
         self.public.writeFile.assert_not_called()
 
+    def test_existing_runtime_bans_and_blacklist_are_observed_not_failed(self):
+        self.backend.get_waf_drop_ip.return_value = {'192.0.2.1': 7}
+        self.backend._free_waf_main__get_rule.side_effect = lambda name: (
+            [[[192, 0, 2, 1], [192, 0, 2, 1], 4102444800]]
+            if name == 'ip_black' else []
+        )
+        result = self.baseline(30, 30)
+        rows = {row['key']: row for row in self.backend.get_safety_baseline(None)['items']}
+        self.assertTrue(rows['runtime_bans_empty']['status'])
+        self.assertTrue(rows['ip_black_empty']['status'])
+        self.assertTrue(rows['url_white_api_compat']['status'])
+        self.assertIn('1', rows['runtime_bans_empty']['detail'])
+        self.assertIn('1', rows['ip_black_empty']['detail'])
+
+    def test_corrupt_rule_json_is_unavailable_not_an_empty_rule(self):
+        def read(path):
+            if path.endswith('init.lua'):
+                return 'local lock_time = tonumber(endtime) or 60'
+            if path.endswith('config.json'):
+                return json.dumps(dict(cc=dict(endtime=30)))
+            if path.endswith('site.json'):
+                return json.dumps({'fixture.example': dict(cc=dict(endtime=30))})
+            if path.endswith('rule/ip_black.json'):
+                return '{'
+            return False
+        self.public.readFile.side_effect = read
+        result = self.backend.get_safety_baseline(None)
+        row = next(item for item in result['items'] if item['key'] == 'ip_black_empty')
+        self.assertFalse(row['status'])
+        self.assertIn('不可用', row['detail'])
+
+    def test_missing_log_phase_is_an_explicit_baseline_warning(self):
+        def read(path):
+            if path.endswith('init.lua'):
+                return 'local lock_time = tonumber(endtime) or 60'
+            if path.endswith('config.json'):
+                return json.dumps(dict(cc=dict(endtime=30)))
+            if path.endswith('site.json'):
+                return json.dumps({'fixture.example': dict(cc=dict(endtime=30))})
+            if path.endswith('free_waf.conf'):
+                return ('init_by_lua_file /www/server/free_waf/init.lua;\n'
+                        'access_by_lua_file /www/server/free_waf/waf.lua;\n')
+            if path.endswith('nginx.conf'):
+                return 'http {}'
+            return False
+        self.public.readFile.side_effect = read
+        result = self.backend.get_safety_baseline(None)
+        row = next(item for item in result['items'] if item['key'] == 'nginx_warnings')
+        self.assertFalse(row['status'])
+        self.assertIn('log_by_lua', row['detail'])
+
 
 if __name__ == '__main__':
     unittest.main()

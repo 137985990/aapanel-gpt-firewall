@@ -997,10 +997,11 @@ class FrontendUiContractTest(unittest.TestCase):
             self.assertRegex(body, r"\besc\s*=\s*waf_dashboard\.text")
         self.assertIn("esc(row.site)", report)
         self.assertIn("esc((row || {})[field]", table)
-        for field in ["row.time", "row.site", "row.ip", "row.method", "row.uri", "row.status", "row.raw", "row.client"]:
+        for field in ["row.time", "row.site", "row.ip", "row.method", "row.uri", "row.status", "row.request", "row.client"]:
             with self.subTest(sample_field=field):
                 self.assertIn(field, samples)
-        self.assertIn("esc(row.raw)", samples)
+        self.assertNotIn("row.raw", samples)
+        self.assertIn("esc(title)", samples)
         self.assertIn("esc(value == null ? '--' : value)", samples)
         self.assertIn("esc(label)", trend)
 

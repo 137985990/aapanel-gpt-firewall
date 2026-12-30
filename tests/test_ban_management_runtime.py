@@ -13,6 +13,7 @@ class BanManagementRuntimeTest(unittest.TestCase):
         found = re.search(r'(?m)^function registration_guard_state_key\(.*?\nend', self.source, re.S)
         self.lua.execute(found.group(0))
         self.lua.execute('''
+            cpath='fixture/'
             ngx.time=function() return now end; ngx.now=ngx.time
             config.open=true; config.retry=6; config.cc.open=true
             site_config['a.example'].open=true; site_config['b.example'].open=true
@@ -55,6 +56,63 @@ class BanManagementRuntimeTest(unittest.TestCase):
             assert(active==1 and disabled==1)
             assert(ngx.shared.free_waf_drop_ip:get(key)==1)
             assert(ngx.shared.free_waf_drop_ip:get(ip)==2)
+        ''')
+
+    def test_corrupt_manual_snapshot_keeps_last_good_bytes_but_disables_enforcement(self):
+        source = self.source
+        for name in ('manual_site_ban_load', 'manual_site_ban_guard'):
+            found = re.search(r'(?m)^function ' + name + r'\(.*?\nend', source, re.S)
+            self.assertIsNotNone(found)
+            self.lua.execute(found.group(0))
+        self.lua.execute('''
+            manual_site_ban_state={valid=true,policy_signature='old',
+                snapshot={revision=string.rep('a',32),entries={}},
+                by_site={['a.example']={['192.0.2.1']={
+                    started_at=900,expires_at=1100}}}}
+            manual_site_ban_read=function() return 'broken','invalid_snapshot' end
+            manual_site_ban_decode=function() return nil,'invalid_snapshot' end
+            assert(manual_site_ban_load(string.rep('b',32))==false)
+            assert(not manual_site_ban_state.valid and manual_site_ban_state.snapshot.revision==string.rep('a',32))
+            assert(next(manual_site_ban_state.by_site)==nil)
+            assert(manual_site_ban_state.unavailable==true)
+            server_name='a.example'; ip='192.0.2.1'
+            assert(manual_site_ban_guard(true)==false)
+        ''')
+
+    def test_corrupt_repeat_snapshot_keeps_last_good_cache_for_read_only_enforcement(self):
+        found = re.search(r'(?m)^function repeat_ban_snapshot\(.*?\nend', self.source, re.S)
+        self.assertIsNotNone(found)
+        self.lua.execute(found.group(0))
+        self.lua.execute('''
+            ngx.time=function() return now end
+            repeat_ban_cache={checked_at=0,stale=false,
+                snapshot={revision='old',bans={}},by_site={}}
+            repeat_ban_read_body=function() return 'broken','invalid_snapshot' end
+            repeat_ban_decode_snapshot=function() return nil,'invalid_snapshot' end
+            local snapshot,err=repeat_ban_snapshot(true)
+            assert(snapshot and snapshot.revision=='old' and err=='invalid_snapshot')
+            assert(repeat_ban_cache.stale==true and repeat_ban_cache.snapshot.revision=='old')
+        ''')
+
+    def test_stale_repeat_snapshot_is_never_used_for_enforcement_or_listing(self):
+        source = self.source
+        for name in ('is_runtime_ban_ip', 'endpoint_normalize_ip', 'repeat_ban_policy',
+                     'repeat_ban_guard', 'repeat_ban_rows'):
+            found = re.search(r'(?m)^function ' + name + r'\(.*?\nend', source, re.S)
+            self.assertIsNotNone(found, name + ' runtime function missing')
+            self.lua.execute(found.group(0))
+        self.lua.execute('''
+            site_config['a.example'].repeat_ban_policy={enabled=true,window_seconds=86400,
+                tiers={{threshold=2,ban_seconds=604800}}}
+            server_name='a.example'; ip='192.0.2.1'; other_html='fixture'
+            repeat_ban_warning=function() end
+            repeat_ban_cache={stale=true, snapshot={revision=string.rep('a',32),bans={
+                {site='a.example',ip=ip,started_at=900,expires_at=1100}}},
+                by_site={['a.example']={[ip]={expires_at=1100}}}}
+            repeat_ban_snapshot=function() return repeat_ban_cache.snapshot,'invalid_snapshot' end
+            assert(repeat_ban_guard(true)==false)
+            local rows,err=repeat_ban_rows('a.example')
+            assert(rows==nil and err=='invalid_snapshot')
         ''')
 
     def test_ttl_unknown_disabled_site_and_expiry_are_honest(self):

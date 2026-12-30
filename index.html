@@ -481,7 +481,7 @@
 	.website_profile_table td{overflow-wrap:anywhere}
 	@media (max-width:720px){.website_profile_controls label{flex:1 1 140px}.website_profile_controls select{width:100%;min-width:0}.waf-dashboard-head{flex-wrap:wrap;gap:10px}.waf-dashboard-head>div{max-width:100%}}
 </style>
-<div class="waf_conter" data-version="0.1.19">
+<div class="waf_conter" data-version="0.1.20">
 	<header class="waf-shell-header">
 		<div class="waf-brand"><div class="waf-brand-mark" aria-hidden="true"><svg viewBox="0 0 32 36" fill="none"><path d="M16 2 29 7v10c0 8-6 13-13 17C9 30 3 25 3 17V7L16 2Z" stroke="currentColor" stroke-width="2"/><path d="m10 17 4 4 8-9" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg></div><div><strong>aapanel GPT Firewall</strong><small>网站安全控制台 · 社区维护版</small></div></div>
 		<div class="waf-shell-state"><span id="waf_config_status">读取配置中</span><span class="waf-runtime-pill" id="waf_shell_status" data-state="unverified" role="status">接入待核验</span><button type="button" class="btn btn-default btn-sm" id="runtime_status_refresh">核验接入</button></div>
@@ -7031,7 +7031,7 @@
 						<div><b>URI</b></div><div class="divpre">'+_this.legacy_log_html(data.uri || '')+'</div>\
 						<div><b>User-Agent</b></div><div class="divpre">'+_this.legacy_log_html(data.user_agent || '')+'</div>\
 						<div><b>命中规则</b></div><div class="divpre">'+_this.legacy_log_html(data.rule || '')+'</div>\
-						<div><b>保存的日志记录（非完整 HTTP 原文）</b></div><div class="divpre">'+_this.legacy_log_html(res.raw || data.raw || '')+'</div>\
+				<div><b>已保存摘要（非完整 HTTP 原文）</b></div><div class="divpre">'+_this.legacy_log_html(data.rule || data.rule_type || '仅提供上述脱敏字段，未返回原始日志')+'</div>\
 					</div>'
 				});
 			},function(xhr,message){if(current()) layer.msg('请求摘要读取失败：'+message,{icon:2});},current);
@@ -7802,7 +7802,7 @@
 				if(!row || kind === 'http_error' && Number(row.status) < 400) return false;
 				if(kind === 'http_error' && !isFinite(Number(row.status))) return false;
 				return Object.keys(filters).every(function(key){
-					var value = diagnostic ? (key === 'ip' ? row.client : row.raw) : row[key];
+					var value = diagnostic ? (key === 'ip' ? row.client : (row.request || row.uri || '')) : row[key];
 					return String(value == null ? '' : value).toLowerCase().indexOf(filters[key]) !== -1;
 				});
 			});
@@ -7810,8 +7810,10 @@
 			page = Math.max(0,Math.min(pages-1,page == null ? this._statistics_sample_pages[kind] || 0 : page));
 			this._statistics_sample_pages[kind] = page;
 			var _this = this, html = rows.slice(page*20,page*20+20).map(function(row){
-				var values = diagnostic ? [row.time,row.site,row.level,row.client,row.raw] : [row.time,row.site,row.ip,row.method,row.uri,row.status,_this.format_bytes(waf_dashboard.count(row.bytes))];
-				return '<tr title="'+esc(row.raw)+'">'+values.map(function(value){return '<td style="overflow-wrap:anywhere">'+esc(value == null ? '--' : value)+'</td>';}).join('')+'</tr>';
+				var request = diagnostic ? (row.request || row.uri || '') : '';
+				var title = diagnostic ? request : [row.time,row.site,row.ip,row.method,row.uri,row.status].join(' ');
+				var values = diagnostic ? [row.time,row.site,row.level,row.client,request] : [row.time,row.site,row.ip,row.method,row.uri,row.status,_this.format_bytes(waf_dashboard.count(row.bytes))];
+				return '<tr title="'+esc(title)+'">'+values.map(function(value){return '<td style="overflow-wrap:anywhere">'+esc(value == null ? '--' : value)+'</td>';}).join('')+'</tr>';
 			}).join('');
 			$('#website_stats_'+kind+'_table').html(html || '<tr><td colspan="'+(diagnostic?5:7)+'">当前样本无匹配记录。</td></tr>');
 			$('#website_stats_'+kind+'_page_info').text('样本匹配 '+rows.length+' 条 · 第 '+(page+1)+' / '+pages+' 页 · 每页 20 条');

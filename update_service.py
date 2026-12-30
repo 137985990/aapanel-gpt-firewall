@@ -27,7 +27,7 @@ except ImportError:
     fcntl = None
 
 
-PLUGIN_VERSION = '0.1.19'
+PLUGIN_VERSION = '0.1.20'
 REPOSITORY = '137985990/aapanel-gpt-firewall'
 API_URL = 'https://api.github.com/repos/' + REPOSITORY + '/releases'
 DOWNLOAD_URL = 'https://github.com/' + REPOSITORY + '/releases/download/'
@@ -1116,6 +1116,7 @@ lua_shared_dict free_waf_drop_ip 10m;
 lua_shared_dict free_waf_drop_sum 10m;
 init_by_lua_file /www/server/free_waf/init.lua;
 access_by_lua_file /www/server/free_waf/waf.lua;
+log_by_lua_block { if ban_404_accumulate then ban_404_accumulate() end }
 server {
     listen 127.0.0.1:39091;
     server_name gpt-firewall-health.invalid;
@@ -1184,10 +1185,10 @@ server {
         rows = self._directives(baseline)
         if ['include', '/www/server/panel/vhost/nginx/*.conf'] not in rows:
             raise UpdateError('unsupported_include', '读取到的宝塔配置未包含受支持的站点入口，请人工核对。')
-        if any(row[0].startswith(('init_by_lua', 'access_by_lua')) or
+        if any(row[0].startswith(('init_by_lua', 'access_by_lua', 'log_by_lua')) or
                row[0] == 'lua_shared_dict' and len(row) > 1 and row[1] in
                ('free_waf', 'free_waf_drop_ip', 'free_waf_drop_sum') for row in rows):
-            raise UpdateError('integration_conflict', '发现已有 Lua 初始化、访问入口或同名共享字典；不会覆盖其他防护配置。')
+            raise UpdateError('integration_conflict', '发现已有 Lua 初始化、访问、日志入口或同名共享字典；不会覆盖其他防护配置。')
         if any(row[0] == 'lua_package_path' for row in rows):
             raise UpdateError('lua_path_conflict', '其他配置已有 Lua 搜索路径，不能安全追加或移除；未修改配置，请人工核对。')
         files = {self.main: main}
