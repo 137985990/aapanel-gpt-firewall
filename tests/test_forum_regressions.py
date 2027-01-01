@@ -103,10 +103,10 @@ class ForumLogRegressionTest(unittest.TestCase):
 
     def test_site_records_escape_only_after_json_decode(self):
         payload = '<script>& "quoted"'
-        self.write_rows([['2026-10-25 12:00:00', '192.0.2.1', 'POST', '/save', payload, 'post', 'rule >> value']])
+        self.write_rows([['2026-10-25 12:00:00', '192.0.2.1', 'POST', '/save', payload, 'post', payload + ' >> value']])
         row = self.read()[0]
-        self.assertEqual(row[4], html.escape(payload, quote=True))
-        self.assertEqual(row[6], 'rule &gt;&gt; value')
+        self.assertEqual(row[4], '未知浏览器 / 未知设备')
+        self.assertEqual(row[6], html.escape(payload, quote=True))
 
     def test_malformed_ban_rows_cannot_hide_valid_history(self):
         now = int(self.backend.get_safe_logs.__globals__['time'].time())

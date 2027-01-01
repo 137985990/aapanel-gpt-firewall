@@ -378,6 +378,31 @@ class SafetyBaselineCCRegressionTest(unittest.TestCase):
     def test_runtime_duration_escalation_is_not_safe_even_with_valid_config(self):
         self.assertIs(self.baseline(30, 30, runtime_safe=False)['status'], False)
 
+    @unittest.skipUnless(os.name == 'posix', 'Linux rule modes')
+    def test_rule_permissions_distinguish_static_rules_from_the_runtime_blacklist(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.backend._free_waf_main__path = directory + os.sep
+            rules = Path(directory) / 'rule'
+            rules.mkdir()
+            for name in ('cn', 'scan_black', 'user_agent', 'user_agent_white', 'header', 'cookie',
+                         'args', 'post', 'url', 'head_white', 'url_black', 'ip_white', 'url_white', 'ip_black'):
+                path = rules / (name + '.json')
+                path.write_text('[]')
+                path.chmod(0o660 if name == 'ip_black' else 0o640)
+            self.baseline(30, 30)
+            def check():
+                return next(row for row in self.backend.get_safety_baseline(None)['items']
+                            if row['key'] == 'rule_permissions')
+            self.assertTrue(check()['status'])
+            target = rules / 'ip_white.json'
+            target.chmod(0o660)
+            self.assertFalse(check()['status'])
+            self.assertIn('ip_white.json', check()['detail'])
+            target.chmod(0o644)
+            self.assertNotIn('其他用户可写', check()['detail'])
+            self.assertEqual(target.stat().st_mode & 0o777, 0o644)
+            self.public.writeFile.assert_not_called()
+
     def test_read_or_parse_failure_names_the_configuration_file_without_writes(self):
         self.baseline(30, 30)
         read = self.public.readFile.side_effect

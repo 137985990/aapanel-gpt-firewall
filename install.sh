@@ -53,6 +53,7 @@ diagnostic_codes = {
     'integration_conflict', 'runtime_incomplete', 'package_identity', 'runtime_entrypoint',
     'config_incomplete', 'response_template', 'scan_rules', 'preflight_failed',
     'nginx_test_failed', 'nginx_reload_failed', 'storage_permissions', 'source_profile', 'migration_conflict',
+    'policy_recovery',
 }
 resources = {
     'repeat_bans.json',
@@ -228,47 +229,109 @@ def fingerprint(path):
             raise ValueError('运行文件不是独占普通文件')
         return dict(dev=info.st_dev, ino=info.st_ino, sha256=hashlib.sha256(stream.read()).hexdigest())
 
-def backup_manual_site_bans(runtime, backup):
-    """Copy existing manual-ban state without creating or interpreting it."""
-    if (backup.parent != runtime or not backup.name.startswith('.gpt-firewall-backup.')
-            or backup.is_symlink() or not backup.is_dir()):
-        raise CheckError('unsafe_resource', '人工封禁备份目录不安全，未更新运行文件', 'runtime_directory')
+def check_manual_bytes(body):
+    # Mirror ScopedBanStore without executing imported plugin code or rewriting records.
+    def unique(pairs):
+        obj = dict(pairs)
+        if len(obj) != len(pairs):
+            raise ValueError()
+        return obj
+
+    name = 'manual_site_bans.json'
+    try:
+        data = json.loads(body.decode('utf-8'), object_pairs_hook=unique)
+    except (ValueError, OverflowError, RecursionError):
+        raise CheckError('invalid_json', '人工封禁快照无法解析或有重复字段，未重置数据', name) from None
+    try:
+        if (type(data) is not dict or set(data) != {'version', 'revision', 'entries'}
+                or type(data['version']) is not int or data['version'] != 1
+                or not re.fullmatch('[0-9a-f]{32}', data['revision'])
+                or type(data['entries']) is not list or len(data['entries']) > 4096):
+            raise ValueError()
+        fields = {'site', 'ip', 'started_at', 'expires_at', 'duration', 'reason', 'evidence_hash'}
+        seen = set()
+        for row in data['entries']:
+            if type(row) is not dict or set(row) != fields:
+                raise ValueError()
+            site, ip = row['site'], row['ip']
+            if (not re.fullmatch(r'[A-Za-z0-9_-][A-Za-z0-9_.-]{0,252}', site) or '..' in site
+                    or type(ip) is not str or len(ip) > 45 or '%' in ip):
+                raise ValueError()
+            address = ipaddress.ip_address(ip)
+            if (str(getattr(address, 'ipv4_mapped', None) or address) != ip or (site, ip) in seen
+                    or row['reason'] != 'risk_advice' or not re.fullmatch('[0-9a-f]{64}', row['evidence_hash'])
+                    or any(type(row[key]) is not int or not 1 <= row[key] <= 9007199254740991
+                           for key in ('started_at', 'expires_at', 'duration'))
+                    or not 60 <= row['duration'] <= 315360000
+                    or row['expires_at'] - row['started_at'] != row['duration']):
+                raise ValueError()
+            seen.add((site, ip))
+    except (TypeError, ValueError):
+        raise CheckError('json_schema', '人工封禁记录不兼容，未重置数据', name) from None
+
+def read_manual_site_bans(runtime, expected=None):
+    """Pin presence, file identity and bytes through backup and storage preparation."""
     for parent in (runtime,) + tuple(runtime.parents):
         if parent.is_symlink():
             raise CheckError('unsafe_resource', '人工封禁运行路径包含符号链接，未更新运行文件',
                              'manual_site_bans.json')
 
-    entries = {}
+    def identity(info):
+        # Windows lstat and fstat can disagree on creation vs. change time.
+        return (info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid,
+                info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns if os.name == 'posix' else None)
+
+    bodies, guards = {}, {}
     for name, limit in (('manual_site_bans.json', 1024 * 1024),
                         ('manual_site_bans.json.lock', 64 * 1024)):
         source = runtime / name
-        if not os.path.lexists(source):
-            entries[name] = dict(existed=False)
+        try:
+            before = source.lstat()
+        except FileNotFoundError:
+            guards[name] = None
             continue
-        if source.is_symlink():
-            raise CheckError('unsafe_resource', '人工封禁快照或锁不能是符号链接，未更新运行文件', name)
+        except OSError:
+            raise CheckError('storage_permissions', '无法核对人工封禁文件状态', name) from None
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise CheckError('unsafe_resource', '人工封禁快照或锁不是独占普通文件，未更新运行文件', name)
         try:
             descriptor = os.open(str(source), os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0)
-                                | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
-        except FileNotFoundError:
-            raise CheckError('migration_conflict', '人工封禁快照在备份期间消失，未更新运行文件', name)
-        try:
+                                 | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0))
             with os.fdopen(descriptor, 'rb') as stream:
-                descriptor = None
                 info = os.fstat(stream.fileno())
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    raise CheckError('unsafe_resource', '人工封禁快照或锁不是独占普通文件，未更新运行文件', name)
+                if identity(info) != identity(before):
+                    raise CheckError('migration_conflict', '人工封禁文件在读取前发生变化', name)
+                if os.name == 'posix' and name == 'manual_site_bans.json':
+                    # The real installer runs as root; unprivileged fixtures use their own uid.
+                    if any(item.st_uid != os.geteuid() or item.st_mode & 0o022
+                           for item in (runtime.lstat(), info)):
+                        raise CheckError('storage_permissions', '人工封禁快照或运行目录权限不安全，未自动改权', name)
                 body = stream.read(limit + 1)
                 if len(body) > limit:
                     raise CheckError('storage_permissions', '人工封禁快照超过容量上限，未更新运行文件', name)
-            current = source.lstat()
-            if ((current.st_dev, current.st_ino, current.st_nlink, current.st_size) !=
-                    (info.st_dev, info.st_ino, info.st_nlink, len(body))):
-                raise CheckError('migration_conflict', '人工封禁快照在备份期间发生变化，未更新运行文件', name)
-        finally:
-            if descriptor is not None:
-                os.close(descriptor)
+            if identity(source.lstat()) != identity(info) or len(body) != info.st_size:
+                raise CheckError('migration_conflict', '人工封禁文件在读取期间发生变化', name)
+        except FileNotFoundError:
+            raise CheckError('migration_conflict', '人工封禁文件在读取期间消失', name) from None
+        except OSError:
+            raise CheckError('storage_permissions', '无法安全读取人工封禁文件', name) from None
+        if name == 'manual_site_bans.json':
+            check_manual_bytes(body)
+        bodies[name] = body
+        guards[name] = hashlib.sha256(json.dumps(identity(info)).encode('ascii') + body).hexdigest()
+    if expected is not None:
+        for name, guard in guards.items():
+            if name not in expected or expected[name] != guard:
+                raise CheckError('migration_conflict', '预检后人工封禁文件发生变化，保留现有数据', name)
+    return bodies, guards
 
+def backup_manual_site_bans(runtime, backup, expected=None):
+    if (backup.parent != runtime or not backup.name.startswith('.gpt-firewall-backup.')
+            or backup.is_symlink() or not backup.is_dir()):
+        raise CheckError('unsafe_resource', '人工封禁备份目录不安全，未更新运行文件', 'runtime_directory')
+    bodies, guards = read_manual_site_bans(runtime, expected)
+    entries = {name: dict(existed=False) for name in guards}
+    for name, body in bodies.items():
         fd, temporary = tempfile.mkstemp(prefix='.manual-ban-backup-', dir=str(backup))
         try:
             with os.fdopen(fd, 'wb') as stream:
@@ -290,6 +353,7 @@ def backup_manual_site_bans(runtime, backup):
                 os.close(fd)
             if temporary is not None and os.path.exists(temporary):
                 os.unlink(temporary)
+    read_manual_site_bans(runtime, guards)
     save_journal(backup / 'manual_site_bans.manifest.json', dict(version=1, files=entries))
 
 # Pin the inspected original runtime, not a vendor name or a forgeable version label.
@@ -314,6 +378,7 @@ KNOWN_COMMUNITY_LUA_SHA256 = frozenset({
     '0e76a60a773ff274e04915528581e1674ac3f15c1c73fe75001bb415bc3a0e4d',
     'c889f2bf8d2339190196af0d31e8083e269a4420b3f2af349bdc9d8b82c039b5',
     'd2b5871637ec6b9dd079968a68e0498e7b340b7956f50bdb5927fa5067c49830',
+    '68649af2045bfff6f504bb7e5141d45f5baaf4014e8db54bb0b81a15dd507682',
 })
 
 def source_profile(runtime):
@@ -525,12 +590,41 @@ def check_repeat_bytes(body):
                     or not integer(r['expires_at'],1,9007199254740991) or not integer(r['duration'],60,31536000)
                     or r['expires_at']-r['started_at'] != r['duration'] or not integer(r['threshold'],2,1000)
                     or not integer(r['trigger_count'],r['threshold'],1000) or not integer(r['window_seconds'],60,604800)
-                    or r['reason'] not in ('cc','404_flood','registration_abuse_verify','registration_abuse_register','endpoint_limit','scan_abuse')
+                    or r['reason'] not in ('cc','404_flood','registration_abuse_verify','registration_abuse_register','endpoint_limit','scan_abuse','login_failure')
                     or not r['path'].startswith('/') or len(r['path'].encode('utf-8')) > 512
                     or any(ord(c)<32 or 127<=ord(c)<=159 or c in '?#\\' for c in r['path'])): raise ValueError()
             seen.add((r['site'],r['ip']))
     except (ValueError, TypeError, AttributeError, OverflowError, RecursionError):
         repeat_stop('重复封禁快照无效；保留原文件，未重新初始化')
+
+def prepare_management_key(runtime):
+    # The master reads this before forking. Workers never need filesystem access to it.
+    path = runtime / '.gpt-firewall-management.key'
+    def reject():
+        raise CheckError('storage_permissions', '本机管理密钥或目录不安全，请核查所有者、权限和内容', 'runtime_directory')
+    if os.name == 'posix':
+        info = runtime.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            reject()
+    try:
+        if not os.path.lexists(path):
+            flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, 'O_BINARY', 0)
+            with os.fdopen(os.open(str(path), flags, 0o600), 'wb') as stream:
+                stream.write(secrets.token_hex(32).encode('ascii'))
+                stream.flush()
+                os.fsync(stream.fileno())
+            sync_directory(runtime)
+        if not stat.S_ISREG(path.lstat().st_mode):
+            reject()
+        flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0)
+        with os.fdopen(os.open(str(path), flags), 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not os.path.samestat(info, path.lstat())
+                    or (os.name == 'posix' and (info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600))
+                    or not re.fullmatch(rb'[0-9a-f]{64}', stream.read(65))):
+                reject()
+    except OSError:
+        reject()
 
 def prepare_repeat_storage(runtime, backup, uid, gid, loaded):
     directory = runtime / '.repeat-bans'
@@ -731,6 +825,7 @@ def prepare_migration_write(path, text, expected, staging):
 
 def publish_migration_write(path, prepared, expected, staging):
     temporary = staging / prepared['name']
+    verify_policy_ready(staging.parent)
     if (temporary.parent != staging or not prepared['name'].startswith('.compatibility-')
             or fingerprint(temporary) != prepared['identity'] or migration_identity(path) != expected):
         raise CheckError('migration_conflict', '迁移发布前文件已改变，未覆盖', path.name)
@@ -738,6 +833,20 @@ def publish_migration_write(path, prepared, expected, staging):
     sync_directory(path.parent)
     sync_directory(staging)
     return prepared['identity']
+
+def verify_policy_ready(runtime):
+    # Only absence is safe. Never open the private journal or follow a linked directory.
+    directory = runtime / '.policy-recovery'
+    try:
+        info = directory.lstat()
+        reparse = getattr(info, 'st_file_attributes', 0) & getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0)
+        if stat.S_ISDIR(info.st_mode) and not reparse:
+            (directory / 'pending.json').lstat()
+    except FileNotFoundError:
+        return
+    except OSError:
+        pass
+    raise CheckError('policy_recovery', '策略恢复未确认或路径异常，请先人工核查并保留恢复记录', 'runtime_directory')
 
 try:
     if mode == 'lock':
@@ -771,7 +880,13 @@ try:
         print(json.dumps(proof))
     elif mode == 'policy_lock':
         if args[0] == 'supported':
-            sys.exit(0 if os.name == 'posix' else 1)
+            print(os.name)
+            sys.exit(0)
+        if args[0] == 'check':
+            verify_policy_ready(mapped('/www/server/free_waf'))
+            if os.name == 'nt' and root:
+                sys.exit(0)
+            # On POSIX also revalidate the inherited, locked descriptor below.
         path = mapped('/www/server/free_waf/.endpoint-policy.lock')
         if args[0] == 'prepare':
             descriptor = os.open(str(path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
@@ -787,7 +902,7 @@ try:
         owner()
         runtime = mapped('/www/server/free_waf')
         backup = Path(args[0])
-        backup_manual_site_bans(runtime, backup)
+        backup_manual_site_bans(runtime, backup, json.loads(os.environ['GPT_FIREWALL_MANUAL_GUARDS']))
     elif mode == 'prepare_storage':
         owner()
         runtime = mapped('/www/server/free_waf')
@@ -807,6 +922,7 @@ try:
                 raise CheckError('storage_permissions', '不为 root 工作进程准备存储', 'runtime_directory')
         else:
             uid, gid = getattr(os, 'geteuid', lambda: 0)(), getattr(os, 'getegid', lambda: 0)()
+        prepare_management_key(runtime)
         try:
             nginx_stopped = prepare_repeat_storage(runtime,backup,uid,gid,active(config_dump))
         except OSError:
@@ -869,11 +985,27 @@ try:
                 if os.name == 'posix':
                     import fcntl
                     fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # 静态规则文件只允许工作组读取，运行数据文件需要保留写权限。
+            static_rule_files = (
+                'cn.json', 'scan_black.json', 'user_agent.json', 'user_agent_white.json',
+                'header.json', 'cookie.json', 'args.json', 'post.json', 'url.json', 'head_white.json',
+                'ip_white.json', 'url_white.json', 'url_black.json',
+            )
+            runtime_writable_files = (blacklist, runtime / 'drop_ip.log')
+            static_paths = tuple(rule_directory / name for name in static_rule_files)
+            managed = {blacklist: original_info, runtime / 'total.json': legacy_info,
+                       rule_directory: rule_directory.lstat(), state_directory: state_directory.lstat()}
+            for path in static_paths + (runtime / 'drop_ip.log',):
+                info = path.lstat()
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    raise CheckError('unsafe_resource', '规则或日志不是独占普通文件', path.name)
+                managed[path] = info
             # Persist original metadata before touching existing data permissions.
-            metadata = {}
-            for path in (blacklist, rule_directory, state_directory, runtime / 'total.json'):
-                info = path.stat()
-                metadata[str(path)] = dict(uid=info.st_uid, gid=info.st_gid, mode=stat.S_IMODE(info.st_mode))
+            metadata = {str(path): dict(uid=info.st_uid, gid=info.st_gid, mode=stat.S_IMODE(info.st_mode))
+                        for path, info in managed.items()}
+            for descriptor, target in zip(descriptors, (blacklist, total)):
+                info = os.fstat(descriptor)
+                metadata[str(target) + '.lock'] = dict(uid=info.st_uid, gid=info.st_gid, mode=stat.S_IMODE(info.st_mode))
             metadata['blacklist_sha256'] = hashlib.sha256(original).hexdigest()
             metadata['legacy_total_sha256'] = hashlib.sha256(legacy).hexdigest()
             with (backup / 'storage-migration.json').open('x', encoding='utf-8') as stream:
@@ -900,51 +1032,31 @@ try:
             if regular(blacklist)[0] != original:
                 raise CheckError('storage_permissions', '迁移前黑名单发生同期变化，未改权限', 'ip_black.json')
             if os.name == 'posix':
-                set_metadata(blacklist, original_info, uid, gid)
-                rule_info = rule_directory.lstat()
-                set_metadata(rule_directory, rule_info, rule_info.st_uid, gid, 0o770, directory=True)
+                # Sticky directory: workers can replace their own blacklist but not panel-owned rules.
+                set_metadata(rule_directory, managed[rule_directory], os.geteuid(), gid, 0o1770, directory=True)
+                for path in static_paths:
+                    set_metadata(path, managed[path], os.geteuid(), gid, 0o640)
+                for path in runtime_writable_files:
+                    set_metadata(path, managed[path], uid, gid, 0o660)
                 set_metadata(total, total_info, uid, gid, 0o600)
-                state_info = state_directory.lstat()
-                set_metadata(state_directory, state_info, uid, gid, 0o700, directory=True)
+                set_metadata(state_directory, managed[state_directory], uid, gid, 0o700, directory=True)
                 for descriptor, target in zip(descriptors, (blacklist, total)):
-                    mode_bits = stat.S_IMODE(target.stat().st_mode)
-                    lock_mode = 0o600 | (0o060 if mode_bits & 0o020 else 0) | (0o006 if mode_bits & 0o002 else 0)
                     os.fchown(descriptor, uid, gid)
-                    os.fchmod(descriptor, lock_mode)
-                # 静态规则文件只保留受管读取权限；运行数据文件单独允许 Nginx 工作组写入。
-                static_rule_files = (
-                    'cn.json', 'scan_black.json', 'user_agent.json', 'user_agent_white.json',
-                    'header.json', 'cookie.json', 'args.json', 'post.json', 'url.json', 'head_white.json'
-                )
-                runtime_writable_files = (
-                    'ip_black.json', 'ip_white.json', 'url_white.json', 'url_black.json'
-                )
-                for name in static_rule_files:
-                    path = rule_directory / name
-                    if path.exists():
-                        body, info = regular(path)
-                        set_metadata(path, info, info.st_uid, info.st_gid, 0o640)
-                for name in runtime_writable_files:
-                    path = rule_directory / name
-                    if path.exists():
-                        body, info = regular(path)
-                        set_metadata(path, info, uid, gid, 0o660)
-                drop_path = runtime / 'drop_ip.log'
-                if drop_path.exists():
-                    drop_body, drop_info = regular(drop_path)
-                    set_metadata(drop_path, drop_info, uid, gid, 0o660)
+                    os.fchmod(descriptor, 0o660 if target == blacklist else 0o600)
             # Old workers may legitimately keep updating the legacy snapshot until reload.
             if regular(blacklist)[0] != original:
                 raise CheckError('storage_permissions', '存储迁移内容核验失败，请检查备份', 'runtime_directory')
         finally:
             for descriptor in descriptors:
                 os.close(descriptor)
+        read_manual_site_bans(runtime, json.loads(os.environ['GPT_FIREWALL_MANUAL_GUARDS']))
         if nginx_stopped:
             print('nginx_stopped')
     elif mode == 'migrate_domestic':
         owner()
+        runtime = mapped('/www/server/free_waf')
+        verify_policy_ready(runtime)
         if os.environ.get('GPT_FIREWALL_SOURCE_PROFILE') == DOMESTIC_PROFILE:
-            runtime = mapped('/www/server/free_waf')
             entries = migration_entries(runtime)
             if migration_digest(entries, runtime) != os.environ.get('GPT_FIREWALL_MIGRATION_DIGEST'):
                 raise CheckError('migration_conflict', '预检后旧配置发生变化，未迁移', 'config.json')
@@ -985,6 +1097,7 @@ try:
                     continue
                 if entry['before'] is None:
                     save_journal(journal, record)
+                    verify_policy_ready(runtime)
                     if migration_identity(path) != actual:
                         raise CheckError('migration_conflict', '数据回退删除前文件发生同期修改，未删除', path.name)
                     path.unlink()
@@ -1054,7 +1167,7 @@ try:
         target = plugin / 'install-status.json'
         if target.is_symlink():
             raise ValueError('安装状态文件路径不安全')
-        data = dict(product='aapanel GPT Firewall', version='0.1.20', plugin_name='free_waf',
+        data = dict(product='aapanel GPT Firewall', version='0.1.21', plugin_name='free_waf',
                     status=outcome, operation=operation, stage=stage, message=message,
                     task_id=identity['task_id'],
                     runtime_write=json.loads(os.environ.get('GPT_FIREWALL_RUNTIME_WRITE') or 'null'),
@@ -1102,13 +1215,14 @@ try:
             runtime = mapped('/www/server/free_waf')
             if runtime.is_symlink() or not runtime.is_dir():
                 raise CheckError('runtime_incomplete', '需要完整的既有运行目录，不支持首次安装', 'runtime_directory')
+            verify_policy_ready(runtime)
             verify_no_pending_migration(runtime)
             for name in ('init.lua', 'free_waf_main.py', 'report_store.py', 'ban_store.py',
                          'website_statistics.py', 'update_service.py', 'index.html', 'info.json', 'rule.json'):
                 file(plugin / name)
             info = load(plugin / 'info.json', dict)
-            if info.get('name') != 'free_waf' or info.get('versions') != '0.1.20':
-                raise CheckError('package_identity', '需要内部标识为 free_waf、版本为 0.1.20 的兼容升级包', 'info.json')
+            if info.get('name') != 'free_waf' or info.get('versions') != '0.1.21':
+                raise CheckError('package_identity', '需要内部标识为 free_waf、版本为 0.1.21 的兼容升级包', 'info.json')
             load(plugin / 'rule.json', list)
             for name in ('init.lua', 'waf.lua', 'drop_ip.log'):
                 path = runtime / name
@@ -1164,12 +1278,13 @@ try:
                 if key not in candidates:
                     load(runtime / key, list)
             print(json.dumps({'source_profile': profile,
+                              'manual_guards': read_manual_site_bans(runtime)[1],
                               'migration_digest': migration_digest(migration_entries(runtime), runtime) if candidates else ''}))
     else:
         raise ValueError('未知的安装器辅助操作')
 except Exception as error:
     print('离线兼容预检或状态记录失败：' + str(error), file=sys.stderr)
-    if mode in ('preflight', 'active', 'prepare_storage', 'backup_manual_site_bans'):
+    if mode in ('preflight', 'active', 'prepare_storage', 'backup_manual_site_bans', 'migrate_domestic', 'verify_domestic'):
         print(json.dumps({'code': error.code if isinstance(error, CheckError) else 'preflight_failed',
                           'resource': error.resource if isinstance(error, CheckError) else ''}))
     sys.exit(1)
@@ -1186,23 +1301,35 @@ temporary=
 locked=false
 nested=false
 diagnostic=
+policy_blocked=false
 export GPT_FIREWALL_RUNTIME_WRITE=
 export GPT_FIREWALL_RUNTIME_BACKUP=
 export GPT_FIREWALL_SOURCE_PROFILE=unidentified
 export GPT_FIREWALL_MIGRATION_DIGEST=
+export GPT_FIREWALL_MANUAL_GUARDS=
 export GPT_FIREWALL_DATA_ROLLBACK=not_needed
 
 nginx_test() { "$nginx" -t -p "$nginx_prefix" -c "$nginx_conf"; }
 nginx_reload() { "$nginx" -s reload -p "$nginx_prefix" -c "$nginx_conf"; }
 fail() { message=$1; diagnostic=${2:-$diagnostic}; printf '%s\n' "$message" >&2; exit 1; }
 
+policy_ready() {
+    if [[ $policy_blocked == false ]] && helper policy_lock check "${policy_descriptor:-}"; then return 0; fi
+    policy_blocked=true
+    diagnostic='{"code":"policy_recovery","resource":"runtime_directory"}'
+    message='策略恢复或配置锁未确认，已停止操作；请保留恢复记录并人工核查。'
+    return 1
+}
+
 finish() {
     local code=$? outcome=success
     trap - EXIT INT TERM
     if [[ $code != 0 ]]; then
         outcome=failed
+        # Do not let a transient journal inspection failure authorize a later rollback reload.
+        if [[ $diagnostic == *'"policy_recovery"'* ]]; then policy_blocked=true; fi
         if [[ -n $backup && -f $backup/compatibility-migration.json ]]; then
-            if GPT_FIREWALL_DATA_ROLLBACK=$(helper restore_domestic "$backup"); then
+            if policy_ready && GPT_FIREWALL_DATA_ROLLBACK=$(helper restore_domestic "$backup"); then
                 export GPT_FIREWALL_DATA_ROLLBACK
             else
                 export GPT_FIREWALL_DATA_ROLLBACK=conflict_or_failed
@@ -1219,7 +1346,9 @@ finish() {
                 elif [[ $rollback == restored && $GPT_FIREWALL_DATA_ROLLBACK == conflict_or_failed ]]; then
                     rollback=restore_data_conflict
                 elif [[ $rollback == restored && $loaded == true ]]; then
-                    if ! nginx_test; then rollback=restore_test_failed
+                    if ! policy_ready; then rollback=restore_policy_blocked
+                    elif ! nginx_test; then rollback=restore_test_failed
+                    elif ! policy_ready; then rollback=restore_policy_blocked
                     elif ! nginx_reload; then rollback=restore_reload_failed
                     fi
                 fi
@@ -1269,17 +1398,23 @@ for directory in "$plugin/html" "$plugin/docs" "$plugin/docs/images"; do
 done
 helper status running "$operation" "$stage" "$message" false false "$rollback" '' ''
 [[ -x $nginx && ! -L $nginx ]] || fail '缺少 aaPanel 自带 Nginx；未更新运行文件。'
-if [[ $operation == install && -d $runtime && ! -L $runtime ]] && helper policy_lock supported; then
-    command -v flock >/dev/null || fail '缺少配置锁工具，未更新运行文件。'
-    helper policy_lock prepare || fail '无法安全准备配置锁，未更新运行文件。'
-    exec {policy_descriptor}<>"$runtime/.endpoint-policy.lock"
-    flock -n "$policy_descriptor" || fail '站点配置正在修改，未更新运行文件。'
-    helper policy_lock verify "$policy_descriptor" || fail '配置锁身份核对失败，未更新运行文件。'
+if [[ $operation == install && -d $runtime && ! -L $runtime ]]; then
+    platform=$(helper policy_lock supported) || fail '无法确认配置锁支持，未更新运行文件。'
+    if [[ $platform == posix ]]; then
+        command -v flock >/dev/null || fail '缺少配置锁工具，未更新运行文件。'
+        helper policy_lock prepare || fail '无法安全准备配置锁，未更新运行文件。'
+        exec {policy_descriptor}<>"$runtime/.endpoint-policy.lock"
+        flock -n "$policy_descriptor" || fail '站点配置正在修改，未更新运行文件。'
+        helper policy_lock verify "$policy_descriptor" || fail '配置锁身份核对失败，未更新运行文件。'
+    elif [[ $platform != nt || -z $root ]]; then
+        fail '缺少配置锁支持，未更新运行文件。'
+    fi
 fi
 preflight=$(helper preflight "$operation") || { diagnostic=$preflight; exit 1; }
 if [[ $operation == install ]]; then
     GPT_FIREWALL_SOURCE_PROFILE=$(printf '%s' "$preflight" | "$python" -c 'import json,sys; print(json.load(sys.stdin)["source_profile"])')
     GPT_FIREWALL_MIGRATION_DIGEST=$(printf '%s' "$preflight" | "$python" -c 'import json,sys; print(json.load(sys.stdin)["migration_digest"])')
+    GPT_FIREWALL_MANUAL_GUARDS=$(printf '%s' "$preflight" | "$python" -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["manual_guards"]))')
 fi
 nginx_test || fail '现有 Nginx 配置测试失败；未更新运行文件。' '{"code":"nginx_test_failed","resource":"nginx.conf"}'
 dump=$("$nginx" -T -p "$nginx_prefix" -c "$nginx_conf" 2>/dev/null) || fail '无法安全读取 Nginx 生效配置；未更新运行文件。'
@@ -1309,13 +1444,15 @@ manual_backup_diagnostic=$(helper backup_manual_site_bans "$backup") || {
     fail '人工封禁快照备份失败；未更新运行文件。' "$diagnostic"
 }
 stage=data_migration
-helper migrate_domestic "$backup" || fail '国内版数据迁移失败；将按本次迁移清单回退，请核查备份。'
+diagnostic=$(helper migrate_domestic "$backup") || fail '国内版数据迁移失败；将按本次迁移清单回退，请核查备份。' "$diagnostic"
 stage=storage_preparation
+policy_ready || exit 1
 diagnostic=$(printf '%s\n' "$dump" | helper prepare_storage "$backup") || fail '无法安全准备运行存储，未替换运行代码；请核查本次备份。' "$diagnostic"
 unset dump
 nginx_stopped=false
 if [[ $diagnostic == nginx_stopped ]]; then loaded=false; nginx_stopped=true; fi
 diagnostic=
+policy_ready || exit 1
 if cmp -s "$plugin/init.lua" "$runtime/init.lua"; then
     stage=complete
     message='兼容升级检查完成；已核对运行存储，init.lua 相同，未覆盖或重载 Nginx。'
@@ -1332,10 +1469,12 @@ mv -f "$temporary" "$runtime/init.lua"
 temporary=
 stage=nginx_test
 nginx_test || fail '更新后的 Nginx 测试失败；将恢复原 init.lua。' '{"code":"nginx_test_failed","resource":"nginx.conf"}'
-helper verify_domestic "$backup" || fail '兼容迁移激活前核对失败；将尝试有界回退，请核查数据和备份。'
+diagnostic=$(helper verify_domestic "$backup") || fail '兼容迁移激活前核对失败；将尝试有界回退，请核查数据和备份。' "$diagnostic"
+policy_ready || exit 1
 if [[ $loaded == true ]]; then
     stage=nginx_reload
     nginx_reload || fail 'Nginx 重载失败；将恢复原 init.lua 并尝试测试、重载旧版本。' '{"code":"nginx_reload_failed","resource":"nginx.conf"}'
+    policy_ready || exit 1
 fi
 stage=complete
 message='离线兼容升级完成；已更新运行 init.lua 并准备专用统计存储与数据权限，配置、规则内容、站点、日志及封禁状态未改动。'

@@ -27,7 +27,7 @@ except ImportError:
     fcntl = None
 
 
-PLUGIN_VERSION = '0.1.20'
+PLUGIN_VERSION = '0.1.21'
 REPOSITORY = '137985990/aapanel-gpt-firewall'
 API_URL = 'https://api.github.com/repos/' + REPOSITORY + '/releases'
 DOWNLOAD_URL = 'https://github.com/' + REPOSITORY + '/releases/download/'
@@ -51,7 +51,8 @@ MANAGED_FILES = (
 WARNING = ('SHA256SUMS 与资源摘要来自同一 GitHub 发布，不是独立数字签名。'
            '不会重启面板；完成后请关闭并重新打开插件。Nginx 重载成功只确认信号发送，仍需人工验收。')
 _LOCAL_LOCKS = {}
-INSTALLER_STAGES = ('preflight', 'backup', 'runtime_update', 'nginx_test', 'nginx_reload', 'complete')
+INSTALLER_STAGES = ('preflight', 'backup', 'data_migration', 'storage_preparation',
+                    'runtime_update', 'nginx_test', 'nginx_reload', 'complete')
 INSTALLER_REASONS = {
     'missing_resource': '必要的既有运行资源缺失。',
     'unsafe_resource': '既有资源路径或符号链接不符合安全要求。',
@@ -65,7 +66,10 @@ INSTALLER_REASONS = {
     'config_incomplete': '既有防护配置缺少必要字段。',
     'response_template': '既有响应模板配置不完整。',
     'scan_rules': '既有扫描器规则结构不兼容。',
-    'storage_permissions': '运行数据存储权限准备未完成，请检查本机迁移记录，未改防护规则。',
+    'storage_permissions': '运行数据或存储检查未通过，请核对文件权限、大小、内容及锁状态。',
+    'source_profile': '无法核验现有运行版本，请先确认插件来源及兼容范围。',
+    'migration_conflict': '数据存在冲突或在升级期间发生变化，请核对本机记录和备份。',
+    'policy_recovery': '存在未确认的策略恢复记录或路径异常，请先人工核查。',
     'preflight_failed': '兼容性检查未通过，请检查本机安装状态。',
     'nginx_test_failed': '宝塔 Nginx 配置检查失败，未确认升级生效。',
     'nginx_reload_failed': '宝塔 Nginx 平滑重载失败，请核对回退结果。',
@@ -75,7 +79,8 @@ INSTALLER_RESOURCES = frozenset(Path(name).name for name in MANAGED_FILES) | fro
     'site.json', 'total.json', 'scan_black.json', 'cn.json', 'ip_black.json', 'ip_white.json',
     'url_white.json', 'url_black.json', 'user_agent_white.json', 'user_agent.json',
     'header.json', 'post.json', 'cookie.json', 'args.json', 'url.json', 'head_white.json',
-    'response_template', 'runtime_directory',
+    'response_template', 'runtime_directory', 'domains.json', 'manual_site_bans.json',
+    'manual_site_bans.json.lock', 'repeat_bans.json',
 ))
 
 
@@ -431,6 +436,53 @@ class UpdateService:
                                     self.plugin != PRODUCTION_PLUGIN or os.geteuid() != 0):
             raise UpdateError('environment', '更新只支持具有文件锁的现有 root 面板环境。')
 
+    @staticmethod
+    def _is_reparse(info):
+        return bool(getattr(info, 'st_file_attributes', 0) &
+                    getattr(stat, 'FILE_ATTRIBUTE_REPARSE_POINT', 0))
+
+    def _assert_policy_ready(self):
+        """Only absence is safe; never read or remove the private recovery journal."""
+        self._safe(self.runtime, directory=True)
+        recovery = self.runtime / '.policy-recovery'
+        try:
+            info = recovery.lstat()
+            if stat.S_ISDIR(info.st_mode) and not self._is_reparse(info):
+                (recovery / 'pending.json').lstat()
+        except FileNotFoundError:
+            return
+        except OSError:
+            pass
+        raise UpdateError('policy_recovery', INSTALLER_REASONS['policy_recovery'])
+
+    @contextmanager
+    def _policy_lock(self):
+        """Match the panel writer's permanent, nonblocking lock after the install lock."""
+        self._assert_policy_ready()
+        path = self.runtime / '.endpoint-policy.lock'
+        self._safe(path, missing=True)
+        flags = os.O_CREAT | os.O_RDWR | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0)
+        descriptor = os.open(str(path), flags, 0o600)
+        try:
+            try:
+                if fcntl is not None:
+                    fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                elif os.name == 'nt' and self._test_mode:
+                    import msvcrt
+                    msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+                else:
+                    raise UpdateError('locking', '系统缺少站点配置锁支持，已禁止操作。')
+            except OSError:
+                raise UpdateError('busy', '站点配置正在修改或锁不可用，已停止操作。') from None
+            info, current = os.fstat(descriptor), path.lstat()
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or
+                    self._is_reparse(current) or not os.path.samestat(info, current)):
+                raise UpdateError('locking', '站点配置锁身份异常，已停止操作。')
+            self._assert_policy_ready()
+            yield
+        finally:
+            os.close(descriptor)
+
     @contextmanager
     def _install_lock(self, task_id):
         path = self.plugin / '.gpt-firewall-install.lock'
@@ -705,6 +757,7 @@ class UpdateService:
     def start(self, tag):
         try:
             self._production()
+            self._assert_policy_ready()
             target = _version(tag)
             if parse_version(target) <= parse_version(self._current()):
                 raise UpdateError('version', '禁止安装当前版本或降级版本。')
@@ -715,6 +768,7 @@ class UpdateService:
             if not release or not release['available']:
                 raise UpdateError('release', '所选版本不在可验证的已发布版本列表中。')
             with self._lock():
+                self._assert_policy_ready()
                 repair_record = self.store / 'integration-repair.json'
                 if repair_record.exists() and self._json(repair_record).get('state') not in ('succeeded', 'rolled_back'):
                     raise UpdateError('recovery_required', '接入修复尚未完整结束，请先检查修复记录与备份，未开始更新。')
@@ -837,7 +891,7 @@ class UpdateService:
         self._save(directory / 'manifest.json', manifest)
         return manifest
 
-    def _rollback(self, backup, manifest, installer_attempted, touched, conflicts):
+    def _rollback(self, backup, manifest, installer_attempted, touched, conflicts, policy_blocked=False):
         errors = []
         conflicts = list(conflicts)
         for name, ownership in touched.items():
@@ -899,15 +953,21 @@ class UpdateService:
             try:
                 status_path = self.plugin / 'install-status.json'
                 report = self._json(status_path) if status_path.exists() else {}
-                reload_needed = reload_needed or (report.get('task_id') == self._install_owner['task_id']
-                                                  and report.get('runtime_changed') is True)
+                if report.get('task_id') == self._install_owner['task_id']:
+                    reload_needed = reload_needed or report.get('runtime_changed') is True
+                    policy_blocked = (policy_blocked or report.get('diagnostic_code') == 'policy_recovery'
+                                      or report.get('rollback') in ('restore_policy_blocked', 'restore_data_conflict'))
             except Exception:
                 pass
-        if reload_needed and runtime_restored:
+        if policy_blocked and reload_needed:
+            errors.append('policy_recovery')
+        elif reload_needed and runtime_restored:
             try:
-                self._restore_nginx()
-            except Exception:
-                errors.append('nginx_restore')
+                with self._policy_lock():
+                    self._restore_nginx()
+            except Exception as error:
+                errors.append('policy_recovery' if isinstance(error, UpdateError)
+                              and error.code == 'policy_recovery' else 'nginx_restore')
         return dict(state='failed' if errors or conflicts else 'restored', errors=errors,
                     conflict=bool(conflicts), conflicts=sorted(set(conflicts)))
 
@@ -959,6 +1019,7 @@ class UpdateService:
         hooks = [row[1] for row in rows if len(row) == 2 and row[0] == 'init_by_lua_file']
         if '/www/server/free_waf/init.lua' not in hooks:
             return
+        self._assert_policy_ready()
         if self._command([str(nginx), '-s', 'reload'] + options)[0] != 0:
             raise UpdateError('nginx', '恢复后的 Nginx 平滑重载失败。')
 
@@ -976,6 +1037,7 @@ class UpdateService:
                 touched, conflicts = {}, []
                 try:
                     transaction.enter_context(self._install_lock(job_id))
+                    self._assert_policy_ready()
                     self._phase(job, 'verify', '正在核对固定来源、版本与下载资源。')
                     if parse_version(job['target_version']) <= parse_version(self._current()):
                         raise UpdateError('version', '既有版本已改变，禁止重复安装或降级。')
@@ -1006,31 +1068,35 @@ class UpdateService:
                     self._phase(job, 'backup', '正在备份受管代码与既有运行入口；不会备份或重置业务状态。')
                     backup = directory / 'backup'
                     manifest = self._backup(backup)
-                    self._phase(job, 'apply', '正在原子替换受管插件代码。')
-                    changes = True
-                    for name, data in payloads.items():
-                        entry = manifest[name]
-                        target = self.plugin / name
-                        self._safe(target, missing=True)
-                        current_hash = hashlib.sha256(self._read(target)).hexdigest() if target.exists() else None
-                        if current_hash != entry.get('sha256'):
-                            conflicts.append(name)
-                            raise UpdateError('concurrent', '受管代码在更新期间发生变化，已停止覆盖。')
-                        touched[name] = {}
-                        try:
-                            self._atomic_write(target, data, metadata=entry.get('metadata'), preserve_times=False,
-                                               mode=0o755 if name == 'install.sh' else 0o644,
-                                               ownership=touched[name], expected_write=entry['write'])
-                        except UpdateError as error:
-                            if error.code == 'concurrent':
+                    # The nested installer acquires this lock itself; never hold it across that call.
+                    with self._policy_lock():
+                        self._phase(job, 'apply', '正在原子替换受管插件代码。')
+                        changes = True
+                        for name, data in payloads.items():
+                            self._assert_policy_ready()
+                            entry = manifest[name]
+                            target = self.plugin / name
+                            self._safe(target, missing=True)
+                            current_hash = hashlib.sha256(self._read(target)).hexdigest() if target.exists() else None
+                            if current_hash != entry.get('sha256'):
                                 conflicts.append(name)
-                            raise
+                                raise UpdateError('concurrent', '受管代码在更新期间发生变化，已停止覆盖。')
+                            touched[name] = {}
+                            try:
+                                self._atomic_write(target, data, metadata=entry.get('metadata'), preserve_times=False,
+                                                   mode=0o755 if name == 'install.sh' else 0o644,
+                                                   ownership=touched[name], expected_write=entry['write'])
+                            except UpdateError as error:
+                                if error.code == 'concurrent':
+                                    conflicts.append(name)
+                                raise
                     self._phase(job, 'install', '正在执行包内离线兼容安装器。')
                     status_path = self.plugin / 'install-status.json'
                     previous_stat = status_path.stat().st_mtime_ns if status_path.exists() else None
                     if hashlib.sha256(self._read(self.runtime / 'init.lua')).hexdigest() != manifest['runtime']['sha256']:
                         conflicts.append('runtime')
                         raise UpdateError('concurrent', '运行代码在更新期间发生变化，未启动安装器。')
+                    self._assert_policy_ready()
                     installer_attempted = True
                     result = self._installer(self.plugin)
                     code = getattr(result, 'returncode', result)
@@ -1048,6 +1114,7 @@ class UpdateService:
                             or report.get('stage') != 'complete'
                             or _version(self._current()) != job['target_version']):
                         raise UpdateError('installer', '安装器退出码、最新状态或目标版本校验失败。')
+                    self._assert_policy_ready()
                     job.update(state='succeeded', stage='complete', message='升级完成，请关闭并重新打开插件，并人工验收业务。',
                                updated_at=self._clock())
                     if job['installer'].get('waf_active') is False:
@@ -1060,7 +1127,10 @@ class UpdateService:
                             self._phase(job, 'rollback', '更新未完成，正在分别恢复受管代码与运行入口。')
                         except Exception:
                             pass
-                        job['rollback'] = self._rollback(backup, manifest, installer_attempted, touched, conflicts)
+                        policy_blocked = (isinstance(error, UpdateError) and error.code == 'policy_recovery'
+                                          or job.get('installer', {}).get('diagnostic_code') == 'policy_recovery')
+                        job['rollback'] = self._rollback(backup, manifest, installer_attempted, touched, conflicts,
+                                                         policy_blocked=policy_blocked)
                     job.update(state='failed', stage='failed', failure_stage=failure_stage,
                                updated_at=self._clock(), error_code=error.code if isinstance(error, UpdateError) else 'internal',
                                message='更新失败；已记录恢复结果，请检查后再操作。')
@@ -1158,11 +1228,13 @@ server {
             except FileExistsError:
                 raise UpdateError('busy', '已有安装任务，未开始接入修复。') from None
             try:
-                yield
+                with self._policy_lock():
+                    yield
             finally:
                 install_lock.rmdir()
 
     def _snapshot(self):
+        self._assert_policy_ready()
         self._safe(self.binary)
         self._safe(self.include, missing=True)
         if self.record.exists():
@@ -1382,6 +1454,7 @@ server {
             os.close(descriptor)
 
     def _assert_unchanged(self, snapshot, owned=False):
+        self._assert_policy_ready()
         self._assert_files_unchanged(snapshot)
         if owned:
             self._owned_bytes()
@@ -1577,6 +1650,7 @@ server {
         return self._probe()
 
     def _nginx(self, operation):
+        self._assert_policy_ready()
         arguments = [str(self.binary)] + (['-s', 'reload'] if operation == 'reload' else ['-t'])
         arguments += ['-p', str(self.server / 'nginx') + '/', '-c', str(self.main)]
         if self._command(arguments, timeout=5)[0] != 0:
@@ -1706,6 +1780,8 @@ server {
                             if snapshot['include_before'] is not None:
                                 snapshot['include_ownership'] = self._publish_include(
                                     snapshot['include_before'], metadata=snapshot['include_metadata'])
+                            if isinstance(error, UpdateError) and error.code == 'policy_recovery':
+                                raise error
                             self._assert_unchanged(snapshot)
                             if reload_attempted:
                                 if snapshot['include_before'] is not None:

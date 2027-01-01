@@ -489,32 +489,27 @@ function repeat_ban_snapshot(force)
 	local revision = shared:get('repeat:v1:revision')
 	local cache = repeat_ban_cache
 	if not force and now-(cache.checked_at or 0) < 10 then
-		if cache.snapshot and (not revision or revision == cache.snapshot.revision) then return cache.snapshot end
-		if cache.error and revision == cache.error_revision then
-			if cache.snapshot and cache.by_site then return cache.snapshot,cache.error end
-			return nil,cache.error
-		end
+		if cache.stale and revision == cache.error_revision then return nil,cache.error end
+		if not cache.stale and cache.snapshot and (not revision or revision == cache.snapshot.revision) then return cache.snapshot end
 	end
 	local body,err = repeat_ban_read_body(cpath .. '.repeat-bans/repeat_bans.json')
 	local snapshot
 	if body then snapshot,err = repeat_ban_decode_snapshot(body) end
-	cache.checked_at,cache.error,cache.error_revision = now,err,revision
+	cache.checked_at = now
 	if not snapshot then
-		if cache.snapshot and cache.by_site then
-			cache.stale=true
-			cache.error=err
-			return cache.snapshot,err
-		end
+		-- An older snapshot may contain a ban already revoked by another worker.
+		if cache.snapshot then cache.last_good_revision=cache.snapshot.revision end
 		cache.snapshot,cache.by_site = nil,nil
-		cache.stale=true
-		return nil,err
+		cache.stale,cache.error,cache.error_revision = true,err or 'read_failed',revision
+		return nil,cache.error
 	end
 	local by_site = {}
 	for _,row in ipairs(snapshot.bans) do
 		by_site[row.site] = by_site[row.site] or {}
 		by_site[row.site][row.ip] = row
 	end
-	cache.snapshot,cache.by_site,cache.stale,cache.error = snapshot,by_site,false,nil
+	cache.snapshot,cache.by_site,cache.stale = snapshot,by_site,false
+	cache.error,cache.error_revision,cache.last_good_revision = nil,nil,nil
 	shared:safe_add('repeat:v1:revision',snapshot.revision)
 	return snapshot
 end
@@ -585,7 +580,7 @@ function repeat_ban_ffi()
 	return ffi
 end
 
-function repeat_ban_read_body(path)
+function repeat_ban_read_body(path,required_uid,max_bytes)
 	local ffi = repeat_ban_ffi()
 	if not ffi then return nil,'lock_unsupported' end
 	local fd = ffi.C.open(path,657408) -- O_RDONLY|O_NONBLOCK|O_NOFOLLOW|O_CLOEXEC
@@ -595,10 +590,12 @@ function repeat_ban_read_body(path)
 	end
 	local ok,body,err = pcall(function()
 		local info = runtime_file_stat({ffi=ffi},fd)
-		if not info or info.nlink ~= 1 or info.mode ~= 384 then return nil,'snapshot_metadata' end
+		if not info or info.nlink ~= 1 or info.mode ~= 384 or
+			(required_uid and info.uid ~= required_uid) then return nil,'snapshot_metadata' end
 		local chunks,size,buf = {},0,ffi.new('char[8192]')
-		while size <= 1048576 do
-			local n = tonumber(ffi.C.gpt_fw_read(fd,buf,math.min(8192,1048577-size)))
+		local limit = max_bytes or 1048576
+		while size <= limit do
+			local n = tonumber(ffi.C.gpt_fw_read(fd,buf,math.min(8192,limit+1-size)))
 			if not n or n < 0 then return nil,'read_failed' end
 			if n == 0 then return table.concat(chunks) end
 			chunks[#chunks+1],size = ffi.string(buf,n),size+n
@@ -1183,10 +1180,44 @@ function compare_ip(ips)
 	return true
 end
 
+function safe_log_path(value)
+	local text=type(value)=='string' and string.match(value,'^[^?#]*') or '/'
+	if string.sub(text,1,1) ~= '/' then text='/' .. text end
+	local stop=2049
+	while stop>1 and (text:byte(stop) or 0)>=128 and text:byte(stop)<192 do stop=stop-1 end
+	return string.sub(text,1,stop-1)
+end
+
+function safe_log_agent(value)
+	if type(value)~='string' or value=='' then return '未知客户端' end
+	local ua=value:lower()
+	local function any(tokens)
+		for _,token in ipairs(tokens) do
+			if ua:find(token,1,true) then return true end
+		end
+		return false
+	end
+	if any({'bot','spider','crawler'}) then return '疑似爬虫' end
+	if any({'curl/','wget/','python-','requests','httpx','okhttp','postmanruntime','axios',
+		'node-fetch','undici','java/'}) then return '已知 API 工具' end
+	local browser=any({'micromessenger','qqbrowser','samsungbrowser','ucbrowser','ucweb','edg/',
+		'edge/','opr/','opera','chrome/','crios/','firefox/','fxios/','safari/'})
+	local device=any({'iphone','ipad','ipod','android'}) and '移动设备'
+		or any({'windows','macintosh','linux'}) and '桌面设备' or '未知设备'
+	return (browser and '浏览器' or '未知浏览器') .. ' / ' .. device
+end
+
+function safe_log_rule(value)
+	if type(value)~='string' or #value>512 then return 'regular' end
+	return value:match('^(.-)%s+>>%s+') or value
+end
+
 function write_log(name,rule,blocked_status)
-	local state = request_context()
 	if type(blocked_status) == 'number' then
-		state.scan_abuse_pending = {reason=name,blocked_status=blocked_status}
+		-- Access and log run in different coroutines of the same request.
+		if not ngx.ctx then ngx.ctx={} end
+		ngx.ctx.gpt_firewall_scan_pending = {reason=name,blocked_status=blocked_status,
+			site=server_name,address=ip,path=ngx.var.uri}
 	end
 	local retry_key = 'retry_' .. ip
 	local count,_ = ngx.shared.free_waf:get(retry_key)
@@ -1203,7 +1234,9 @@ function write_log(name,rule,blocked_status)
 		error_rule = nil
 	end
 	
-	local logtmp = {ngx.localtime(),ip,method,request_uri,ngx.var.http_user_agent,name,rule}
+	rule=safe_log_rule(rule)
+	local logtmp = {ngx.localtime(),ip,method,safe_log_path(request_uri),
+		safe_log_agent(ngx.var.http_user_agent),name,rule}
 	local logstr = json.encode(logtmp) .. "\n"
 	write_to_file(logstr)
 	inc_log(name,rule)
@@ -1213,7 +1246,8 @@ function write_drop_ip_entry(client_ip, site_name, request_path, drop_time, reas
 	local filename = cpath .. 'drop_ip.log'
 	local fp = io.open(filename,'ab')
 	if fp == nil then return false end
-	local logtmp = {os.time(),client_ip,site_name or '',request_path or '',drop_time,reason or 'auto'}
+	local source=type(reason)=='string' and reason:match('^[a-z0-9_]+$') or 'auto'
+	local logtmp = {os.time(),client_ip,site_name or '',safe_log_path(request_path),drop_time,source}
 	local logstr = json.encode(logtmp) .. "\n"
 	fp:write(logstr)
 	fp:flush()
@@ -2241,13 +2275,13 @@ function is_ngx_match(rules,sbody,rule_name)
 				if body and rule ~="" then
 					for _,value in ipairs(values) do
 						if type(value) == "string" and ngx_match(ngx.unescape_uri(value),rule,"isjo") then
-							error_rule = rule .. ' >> ' .. k .. ':' .. value
+							error_rule = '规则 #' .. i
 							return true
 						end
 					end
 					if type(k) == "string" then
 						if ngx_match(ngx.unescape_uri(k),rule,"isjo") then
-							error_rule = rule .. ' >> ' .. k
+							error_rule = '规则 #' .. i
 							return true
 						end
 					end
@@ -2789,36 +2823,50 @@ function ban_management_response()
 	ngx.exit(200)
 end
 
+-- Read once in the master. A missing key disables management, not site protection.
+local management_key = repeat_ban_read_body(cpath .. '.gpt-firewall-management.key',0,64)
+function management_authorized(verb)
+	local proof = request_header and request_header['x-gpt-firewall-auth']
+	local target = ngx.var.request_uri
+	if not management_key or #management_key ~= 64 or not management_key:match('^[0-9a-f]+$')
+		or type(proof) ~= 'string' or #proof > 80 or not target or #target > 2048
+		or target:match('^[^?]+') ~= uri or not ngx.hmac_sha1 then return false end
+	local stamp,nonce,mac = proof:match('^(%d+):([0-9a-f]+):([%w+/=]+)$')
+	if not stamp or #nonce ~= 32 or #mac ~= 28 or math.abs(ngx.time()-tonumber(stamp)) > 5 then return false end
+	local message = stamp .. ':' .. nonce .. '\n' .. verb .. '\n' .. target
+	local expected = ngx.encode_base64(ngx.hmac_sha1(management_key,message))
+	if not expected or #expected ~= #mac then return false end
+	local different = false
+	for i=1,#mac do
+		if mac:byte(i) ~= expected:byte(i) then different=true end
+	end
+	if different then return false end
+	-- A read must not mutate shared state. Never evict bans to record a write nonce.
+	return verb == 'GET' or ngx.shared.free_waf:safe_add('management:v1:' .. nonce,1,12) == true
+end
+
 function min_route()
-	if ngx.var.remote_addr ~= '127.0.0.1' then return false end
-	if uri == '/get_active_bans_runtime' or uri == '/remove_active_ban_runtime' then
-		if ngx.var.server_name ~= 'gpt-firewall-health.invalid' then return false end
+	if ngx.var.remote_addr ~= '127.0.0.1' or ngx.var.server_name ~= 'gpt-firewall-health.invalid' then return false end
+	local verb = ngx.req.get_method()
+	local nonce = string.match(uri or '', '^/_gpt_firewall_health/([0-9a-f]+)$')
+	if verb == 'GET' and nonce and #nonce == 32 then
+		return return_message(200, {product='aapanel GPT Firewall', version='0.1.21',
+			nonce=nonce, worker_pid=ngx.worker.pid()})
+	end
+	ngx.header['Cache-Control']='no-store'
+	if verb == 'GET' and management_authorized(verb) then
 		if uri == '/get_active_bans_runtime' then return ban_management_response() end
-		return return_message(200,remove_active_ban_runtime())
+		if uri == '/get_manual_site_bans' then return manual_site_ban_response() end
+		if uri == '/get_btwaf_drop_ip' then return return_message(200,get_btwaf_drop_ip(),true) end
+		if uri == '/get_permanent_ban_ips' then return return_message(200,get_permanent_ban_ips(),true) end
+	elseif verb == 'POST' and management_authorized(verb) then
+		if uri == '/remove_active_ban_runtime' then return return_message(200,remove_active_ban_runtime()) end
+		if uri == '/remove_btwaf_drop_ip' then return return_message(200,remove_btwaf_drop_ip()) end
+		if uri == '/clean_btwaf_drop_ip' then return return_message(200,clean_btwaf_drop_ip()) end
+		if uri == '/remove_repeat_ban' then return return_message(200,remove_repeat_ban()) end
+		if uri == '/remove_permanent_ban_ip' then return return_message(200,remove_permanent_ban_ip()) end
 	end
-	if uri == '/get_manual_site_bans' then return manual_site_ban_response() end
-	if ngx.var.server_name == 'gpt-firewall-health.invalid' then
-		local nonce = string.match(uri or '', '^/_gpt_firewall_health/([0-9a-f]+)$')
-		if nonce and #nonce == 32 then
-			return_message(200, {product='aapanel GPT Firewall', version='0.1.20',
-				nonce=nonce, worker_pid=ngx.worker.pid()})
-		else
-			ngx.exit(404)
-		end
-	end
-	if uri == '/get_btwaf_drop_ip' then
-		return_message(200,get_btwaf_drop_ip(),true)
-	elseif uri == '/remove_btwaf_drop_ip' then
-		return_message(200,remove_btwaf_drop_ip())
-	elseif uri == '/clean_btwaf_drop_ip' then
-		return_message(200,clean_btwaf_drop_ip())
-	elseif uri == '/get_permanent_ban_ips' then
-		return_message(200,get_permanent_ban_ips())
-	elseif uri == '/remove_permanent_ban_ip' then
-		return_message(200,remove_permanent_ban_ip())
-	elseif uri == '/remove_repeat_ban' then
-		return_message(200,remove_repeat_ban())
-	end
+	return ngx.exit(404)
 end
 
 function return_message(status,msg,is_array)
@@ -2902,8 +2950,8 @@ function ban_404_accumulate()
 	-- The log phase shares request state with access, but must not leave scratch
 	-- values from its identity rebuild in the suspended access context.
 	local state,saved = request_context_snapshot()
-	local pending = state.scan_abuse_pending
-	state.scan_abuse_pending = nil
+	local pending = ngx.ctx.gpt_firewall_scan_pending
+	ngx.ctx.gpt_firewall_scan_pending = nil
 	local ok,result = pcall(function()
 		local status = ngx.var.status
 		local site_name = ngx.var.server_name or ''
@@ -2917,10 +2965,13 @@ function ban_404_accumulate()
 		local site = site_config[site_name]
 		if site and site['open'] ~= true then return false end
 		local current_uri = ngx.var.uri or ''
-		if tostring(status) == "404" then
-			if ngx_match(current_uri,"\\.(jpg|jpeg|png|gif|css|js|ico|woff|woff2|svg)$","isjo") then return false end
-			if not is_scan_like_404_path(current_uri) then return false end
-		end
+		-- The legacy 404 path list is not a filter for the two opt-in policies.
+		local scan_404 = tostring(status) == "404"
+			and not ngx_match(current_uri,"\\.(jpg|jpeg|png|gif|css|js|ico|woff|woff2|svg)$","isjo")
+			and is_scan_like_404_path(current_uri)
+		local login = site and site.login_failure_policy
+		if not scan_404 and type(pending) ~= 'table'
+			and (type(login) ~= 'table' or login.enabled ~= true) then return false end
 		if site and site['cdn'] then
 			-- Legacy header acceptance is not sufficient proof for an automatic ban.
 			local proxies = site['cdn_trusted_proxy']
@@ -2951,12 +3002,14 @@ function ban_404_accumulate()
 		if ip_white() or user_agent_white() or url_white() then return false end
 		local login_banned = login_failure_guard()
 		if login_banned then return true end
-		if tostring(status) ~= "404" and type(pending) ~= 'table' then return false end
-		if ip_white() or user_agent_white() or url_white() then return false end
+		if not scan_404 and type(pending) ~= 'table' then return false end
 		-- Log phase cannot send a response; existing bans must not become new events.
 		if manual_site_ban_guard(true) or repeat_ban_guard(true) or drop(true) or ip_black(true) then return false end
-		if pending then scan_abuse_event(pending.reason,pending.blocked_status) end
-		if tostring(status) ~= "404" then return false end
+		if type(pending) == 'table' and pending.site == site_name and pending.address == request_ip
+			and pending.path == current_uri and pending.blocked_status == tonumber(status) then
+			if scan_abuse_event(pending.reason,pending.blocked_status) then return true end
+		end
+		if not scan_404 then return false end
 		local cnt,_ = ngx.shared.free_waf:get(key_404)
 		if cnt and cnt >= 80 then
 			-- Share the site's short-ban record, not CC's separate 60-second duration.

@@ -103,6 +103,7 @@ class RepeatBanPolicyTest(unittest.TestCase):
             httpGet=Mock(side_effect=AssertionError('unexpected network')),
             serviceReload=Mock(side_effect=AssertionError('unchecked reload')))
         self.backend = load_backend(self.public)
+        self.backend._free_waf_main__management_exchange = self.public.httpGet
         self.backend._free_waf_main__path = str(self.root) + os.sep
         self.backend._free_waf_main__PATH = str(ROOT) + os.sep
         self.backend._free_waf_main__update_request_is_post = Mock(return_value=True)
@@ -548,7 +549,7 @@ class RepeatBanPolicyTest(unittest.TestCase):
     def test_remove_uses_fixed_loopback_route_and_verifies_all_persisted_rows(self):
         self.snapshot([record(ip='2001:db8::1'), record(site='other.example')])
         def unban(url):
-            self.assertEqual(url, 'http://127.0.0.1/remove_repeat_ban?site=fixture.example&ip=2001%3Adb8%3A%3A1&reset_counts=0')
+            self.assertEqual(url, '/remove_repeat_ban?site=fixture.example&ip=2001%3Adb8%3A%3A1&reset_counts=0')
             self.snapshot([record(site='other.example')])
             return '{"status":true}'
         self.public.httpGet.side_effect = unban

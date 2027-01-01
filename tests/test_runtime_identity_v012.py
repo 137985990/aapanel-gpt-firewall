@@ -37,7 +37,8 @@ function fixture_md5(value)
     -- Stable synthetic identity only, as in audit_runtime_routes.lua; not a crypto test.
     local hash=5381
     for i=1,#value do hash=(hash*33+value:byte(i))%2147483647 end
-    return string.format('%032x',hash)
+    -- The scan sketch takes its slot from the first eight digits.
+    return string.rep(string.format('%08x',hash),4)
 end
 function fixture_match(value,pattern)
     if value==nil then return nil end
@@ -168,6 +169,7 @@ function runtime_atomic_write(path,body)
     ip_black_rules=json.decode(body)
     return true
 end
+fixture_real_write_log=write_log
 function write_log() end
 fixture_real_post=post
 for _,name in ipairs({'total_log_worker_init','registration_guard','url_black','drop_abroad',
@@ -266,7 +268,7 @@ class RuntimeIdentitySourceTest(unittest.TestCase):
 
     def test_health_reports_v012_runtime(self):
         body = function_body(self.source, 'min_route')
-        self.assertIn("version='0.1.20'", body)
+        self.assertIn("version='0.1.21'", body)
         self.assertNotIn("version='0.1.11'", body)
 
     def test_every_yielding_body_read_uses_the_request_context_guard(self):
@@ -398,6 +400,35 @@ class RuntimeIdentityLuaTest(unittest.TestCase):
             self.lua.execute(body)
         except Exception as error:
             self.fail(str(error))
+
+    def test_scan_evidence_crosses_coroutines_once_and_never_crosses_requests(self):
+        self.check('''
+            local deliveries=0
+            function scan_abuse_event(reason,status)
+                assert(reason=='user_agent' and status==403)
+                deliveries=deliveries+1
+            end
+            local function rejected()
+                ngx.ctx={}
+                ngx.var.server_name='a.example'; ngx.var.remote_addr='192.0.2.1'
+                ngx.var.uri='/.env'; ngx.var.status='403'
+                local thread=coroutine.create(function()
+                    identify()
+                    retry_cycle=60
+                    fixture_real_write_log('user_agent','regular',403)
+                end)
+                assert(coroutine.resume(thread))
+            end
+            rejected()
+            scan(2)
+            assert(deliveries==1,'same request must reach log phase once')
+            rejected(); ngx.ctx={}; scan()
+            rejected(); ngx.var.server_name='b.example'; scan()
+            rejected(); ngx.var.remote_addr='192.0.2.2'; scan()
+            rejected(); ngx.var.uri='/other'; scan()
+            rejected(); ngx.var.status='200'; scan()
+            assert(deliveries==1,'unrelated or non-rejected response received evidence')
+        ''')
 
     def test_strict_empty_or_absent_ranges_ignore_spoofed_headers(self):
         self.check('''
@@ -802,6 +833,54 @@ class RuntimeIdentityLuaTest(unittest.TestCase):
             end
             ngx.var.uri='/.env'; ngx.var.status=200; scan(81); assert_quiet()
             assert(#ngx.shared.free_waf:get_keys()==0)
+        ''')
+
+    def test_configured_login_404_is_independent_of_legacy_scanner(self):
+        self.check('''
+            local site=site_config['a.example']
+            site.login_failure_policy={enabled=true,failure_paths={'/account/login$'},
+                status_codes={404},window_seconds=60,threshold=2,ban_seconds=300}
+            ngx.var.uri='/account/login'; ngx.var.request_uri=ngx.var.uri
+            site.url_white={'^/account/login$'}; scan(3); assert_quiet()
+            site.url_white={}; ngx.var.status=403; scan(3); assert_quiet()
+            ngx.var.status=404; scan(); assert_quiet()
+            scan()
+            assert(ngx.shared.free_waf_drop_ip:ttl(ban_key())==300,'configured login 404 ignored')
+            assert(#drop_logs==1 and drop_logs[1].reason=='login_failure')
+            assert(not count_for('a.example','192.0.2.1'))
+        ''')
+
+    def test_confirmed_scan_404_does_not_require_a_legacy_scanner_path(self):
+        self.check('''
+            site_config['a.example'].scan_abuse_policy={enabled=true,window_seconds=60,
+                hit_threshold=10,distinct_targets=3,min_families=2,ban_seconds=600}
+            ngx.var.request_id=string.rep('a',32)
+            local paths={'/server-status','/appsettings.json','/server-info','/web.config'}
+            for i=1,12 do
+                ngx.var.uri=paths[i%4+1]; ngx.var.request_uri=ngx.var.uri
+                scan()
+            end
+            assert_quiet()
+            for i=1,10 do
+                ngx.ctx={}
+                ngx.var.uri=paths[i%4+1]; ngx.var.request_uri=ngx.var.uri
+                identify(); retry_cycle=60
+                fixture_real_write_log('user_agent','regular',404)
+                scan()
+                if i<10 then assert_quiet() end
+            end
+            assert(ngx.shared.free_waf_drop_ip:get(ban_key())=='scan_abuse','confirmed 404 was lost')
+            assert(#drop_logs==1 and drop_logs[1].reason=='scan_abuse')
+            assert(not count_for('a.example','192.0.2.1'))
+        ''')
+
+    def test_scan_ban_does_not_also_increment_the_legacy_404_counter(self):
+        self.check('''
+            function scan_abuse_event() return true end
+            retry_cycle=60
+            fixture_real_write_log('user_agent','regular',404)
+            scan()
+            assert(not count_for('a.example','192.0.2.1'),'already banned request counted again')
         ''')
 
     def test_counter_window_does_not_slide_or_reuse_old_global_404(self):

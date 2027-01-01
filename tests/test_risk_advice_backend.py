@@ -313,6 +313,9 @@ class RiskAdviceBackendTest(unittest.TestCase):
         self.assertFalse((self.root / 'manual_site_bans.json').exists())
 
     def test_fresh_worker_proof_requires_exact_snapshot_and_policy_signature(self):
+        key = self.root / '.gpt-firewall-management.key'
+        key.write_bytes(b'b' * 64)
+        key.chmod(0o600)
         snapshot = dict(version=1, revision='a' * 32, entries=[])
         self.backend.__dict__.pop('_free_waf_main__risk_runtime_matches')
         expected = dict(status=True, valid=True, revision='a' * 32, entries=[], policy_signature='b' * 32)
@@ -326,8 +329,12 @@ class RiskAdviceBackendTest(unittest.TestCase):
                 self.assertEqual(self.backend._free_waf_main__risk_runtime_matches(snapshot, 'b' * 32),
                                  not changed)
         self.assertTrue(connection.sendall.call_args[0][0].startswith(b'GET /get_manual_site_bans HTTP/1.0\r\n'))
+        self.assertIn(b'X-GPT-Firewall-Auth: ', connection.sendall.call_args[0][0])
 
     def test_worker_proof_has_absolute_deadline_for_headers_and_body(self):
+        key = self.root / '.gpt-firewall-management.key'
+        key.write_bytes(b'b' * 64)
+        key.chmod(0o600)
         self.backend.__dict__.pop('_free_waf_main__risk_runtime_matches')
         snapshot = dict(version=1, revision='a' * 32, entries=[])
         value = dict(status=True, valid=True, revision='a' * 32, entries=[], policy_signature='b' * 32)

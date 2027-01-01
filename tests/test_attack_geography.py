@@ -9,7 +9,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
-from test_panel_performance import load_backend
+from tests.test_panel_performance import load_backend
 
 
 class AttackGeographyTest(unittest.TestCase):

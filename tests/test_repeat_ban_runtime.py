@@ -28,6 +28,12 @@ class RepeatBanRuntimeTest(unittest.TestCase):
             (root / 'logs').mkdir()
             runtime = root / 'runtime'
             runtime.mkdir(mode=0o755)
+            from tests.test_panel_performance import load_backend
+            panel = load_backend(None)
+            panel._free_waf_main__path = str(runtime) + os.sep
+            key = runtime / '.gpt-firewall-management.key'
+            key.write_bytes(os.urandom(32).hex().encode('ascii'))
+            key.chmod(0o600)
             state = runtime / '.repeat-bans'
             state.mkdir(mode=0o700)
             snapshot_file = state / 'repeat_bans.json'
@@ -107,10 +113,19 @@ class RepeatBanRuntimeTest(unittest.TestCase):
             self.addCleanup(diagnostic_stream.close)
             process = None
 
-            def request(path='/fixture.txt', host='fixture.example', agent='fixture-browser', method='GET'):
+            def proof(path):
+                wire = panel._free_waf_main__management_wire(path)
+                return wire.split(b'X-GPT-Firewall-Auth: ')[1].split(b'\r\n')[0]
+
+            health = 'gpt-firewall-health.invalid'
+
+            def request(path='/fixture.txt', host='fixture.example', agent='fixture-browser', method='GET', auth=None):
                 connection = http.client.HTTPConnection('127.0.0.1', port, timeout=2)
                 try:
-                    connection.request(method, path, headers={'Host': host, 'User-Agent': agent})
+                    headers = {'Host': host, 'User-Agent': agent}
+                    if host == health and not path.startswith('/_gpt_firewall_health/') and auth is not False:
+                        headers['X-GPT-Firewall-Auth'] = auth or proof(path)
+                    connection.request(method, path, headers=headers)
                     response = connection.getresponse()
                     return response.status, response.read(4096), dict(response.getheaders())
                 finally:
@@ -143,6 +158,10 @@ class RepeatBanRuntimeTest(unittest.TestCase):
 
             try:
                 start()
+                self.assertEqual(request('/get_active_bans_runtime', health, auth=False)[0], 404)
+                self.assertEqual(request('/get_btwaf_drop_ip', health, auth=b'invalid')[0], 404)
+                self.assertEqual(request('/clean_btwaf_drop_ip', health)[0], 404)
+                self.assertEqual(request('/get_btwaf_drop_ip', health)[0], 200)
                 if scan:
                     paths = ['/a/.env', '/b/.env', '/c/.env', '/a/.git/config', '/b/.git/config', '/c/.git/config']
                     for n in range(60):
@@ -169,9 +188,14 @@ class RepeatBanRuntimeTest(unittest.TestCase):
                         self.assertEqual(request()[0], 403)
                     _, body, _ = request('/get_active_bans_runtime', 'gpt-firewall-health.invalid')
                     self.assertEqual(next(r['expires_at'] for r in json.loads(body)['rows'] if r['reason'] == 'scan_abuse'), expires)
-                    _, body, _ = request('/remove_active_ban_runtime?id=' + row['runtime_id'] + '&revision=' + row['runtime_revision'],
-                                         'gpt-firewall-health.invalid', method='POST')
+                    target = '/remove_active_ban_runtime?id=' + row['runtime_id'] + '&revision=' + row['runtime_revision']
+                    signed = proof(target)
+                    self.assertEqual(request(target, health, method='POST', auth=False)[0], 404)
+                    self.assertEqual(request(target + '0', health, method='POST', auth=signed)[0], 404)
+                    self.assertEqual(request()[0], 403)
+                    _, body, _ = request(target, health, method='POST', auth=signed)
                     self.assertTrue(json.loads(body)['status'])
+                    self.assertEqual(request(target, health, method='POST', auth=signed)[0], 404)
                     self.assertEqual(request()[0], 200)
                     history = [json.loads(line) for line in (runtime / 'drop_ip.log').read_text().splitlines()]
                     self.assertEqual(sum(r[-1] == 'scan_abuse' for r in history), 1)
@@ -204,7 +228,7 @@ class RepeatBanRuntimeTest(unittest.TestCase):
                 with lock_path.open('rb') as held:
                     fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
                     before = time.monotonic()
-                    status, body, _ = request('/remove_repeat_ban?site=fixture.example&ip=127.0.0.1')
+                    status, body, _ = request('/remove_repeat_ban?site=fixture.example&ip=127.0.0.1', health, method='POST')
                     self.assertLess(time.monotonic() - before, 1, 'lock contention must not block a worker')
                     self.assertEqual(status, 200)
                     self.assertFalse(json.loads(body)['status'])
@@ -213,7 +237,7 @@ class RepeatBanRuntimeTest(unittest.TestCase):
                 start()
                 self.assertEqual(request()[0], 403)
                 self.assertEqual(request(host='other.example')[0], 200)
-                status, body, _ = request('/remove_repeat_ban?site=fixture.example&ip=127.0.0.1')
+                status, body, _ = request('/remove_repeat_ban?site=fixture.example&ip=127.0.0.1', health, method='POST')
                 self.assertEqual(status, 200)
                 self.assertTrue(json.loads(body)['status'])
                 self.assertEqual(json.loads(snapshot_file.read_text())['bans'], [])

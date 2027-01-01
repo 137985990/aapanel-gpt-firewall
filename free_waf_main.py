@@ -124,13 +124,13 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
         module = sys.modules.get(key)
         if (module is None or getattr(module, '__file__', None) != path
                 or getattr(module, '_source_signature', None) != signature
-                or getattr(module, 'PLUGIN_VERSION', '') != '0.1.20'):
+                or getattr(module, 'PLUGIN_VERSION', '') != '0.1.21'):
             spec = importlib.util.spec_from_file_location(key, path)
             module = importlib.util.module_from_spec(spec)
             # Read source explicitly: same-second upgrades must not reuse stale bytecode.
             source = spec.loader.get_source(key)
             exec(compile(source, path, 'exec', dont_inherit=True), module.__dict__)
-            if getattr(module, 'PLUGIN_VERSION', '') != '0.1.20':
+            if getattr(module, 'PLUGIN_VERSION', '') != '0.1.21':
                 raise ValueError('服务版本不匹配，请重新打开插件')
             module._source_signature = signature
             sys.modules[key] = module
@@ -1552,6 +1552,37 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
         except Exception:
             return public.returnMsg(False, '分析未完成：请检查站点、日志目录与防护配置；未写入或更改封禁。')
 
+    def __management_wire(self, target):
+        import base64
+        import hashlib
+        import hmac
+        import secrets
+        import stat
+        path = target.partition('?')[0]
+        if path in ('/get_active_bans_runtime', '/get_manual_site_bans', '/get_btwaf_drop_ip',
+                    '/get_permanent_ban_ips'):
+            method = 'GET'
+        elif path in ('/remove_active_ban_runtime', '/remove_repeat_ban',
+                      '/remove_btwaf_drop_ip', '/clean_btwaf_drop_ip',
+                      '/remove_permanent_ban_ip'):
+            method = 'POST'
+        else:
+            raise ValueError('unknown management route')
+        if len(target) > 2048 or not re.fullmatch(r'[!-~]+', target):
+            raise ValueError('invalid management target')
+        with self.__open_regular_file(self.__path + '.gpt-firewall-management.key') as stream:
+            info = os.fstat(stream.fileno())
+            key = stream.read(65)
+        if (info.st_nlink != 1 or not re.fullmatch(rb'[0-9a-f]{64}', key)
+                or (os.name == 'posix' and (info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600))):
+            raise ValueError('invalid management key')
+        identity = str(int(time.time())) + ':' + secrets.token_hex(16)
+        message = '\n'.join((identity, method, target)).encode('ascii')
+        proof = base64.b64encode(hmac.new(key, message, hashlib.sha1).digest()).decode('ascii')
+        return ('{} {} HTTP/1.0\r\nHost: gpt-firewall-health.invalid\r\n'
+                'X-GPT-Firewall-Auth: {}:{}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+                ).format(method, target, identity, proof).encode('ascii')
+
     def __risk_runtime_matches(self, snapshot, signature, wait=False):
         import http.client
         import io
@@ -1563,10 +1594,10 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return False
+                request = self.__management_wire('/get_manual_site_bans')
                 connection = socket.create_connection(('127.0.0.1', 39091), timeout=min(0.35, remaining))
                 connection.settimeout(min(0.35, max(0.001, deadline - time.monotonic())))
-                connection.sendall(b'GET /get_manual_site_bans HTTP/1.0\r\n'
-                                   b'Host: gpt-firewall-health.invalid\r\nConnection: close\r\n\r\n')
+                connection.sendall(request)
                 chunks, size, limit = [], 0, 1024 * 1024 + 16384
                 # Bound the complete wire read, including slowly arriving HTTP headers.
                 while True:
@@ -1740,17 +1771,21 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                     revision=hashlib.sha256(raw).hexdigest(), signature=hashlib.md5(raw).hexdigest())
 
     def __ban_runtime_request(self, path, params=None):
-        """Fixed loopback listener, bounded complete HTTP read, no proxy or redirects."""
-        import http.client
-        import io
-        import socket
         from urllib.parse import urlencode
         if path not in ('/get_active_bans_runtime', '/remove_active_ban_runtime'):
             raise ValueError('unknown ban runtime route')
         target = path + ('?' + urlencode(params) if params is not None else '')
-        method = 'POST' if params is not None else 'GET'
-        request = ('{} {} HTTP/1.0\r\nHost: gpt-firewall-health.invalid\r\n'
-                   'Content-Length: 0\r\nConnection: close\r\n\r\n').format(method, target).encode('ascii')
+        value = self.__repeat_json(self.__management_exchange(target))
+        if type(value) is not dict or value.get('status') is not True:
+            raise ValueError('runtime did not confirm operation')
+        return value
+
+    def __management_exchange(self, target):
+        """Fixed loopback listener, bounded complete HTTP read, no proxy or redirects."""
+        import http.client
+        import io
+        import socket
+        request = self.__management_wire(target)
         limit, deadline = 4 * 1024 * 1024, time.monotonic() + 0.8
         with socket.create_connection(('127.0.0.1', 39091), timeout=0.35) as connection:
             connection.settimeout(0.35)
@@ -1777,10 +1812,9 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
 
         response = http.client.HTTPResponse(BufferedResponse())
         response.begin()
-        value = self.__repeat_json(response.read(limit + 1))
-        if response.status != 200 or type(value) is not dict or value.get('status') is not True:
+        if response.status != 200:
             raise ValueError('runtime did not confirm operation')
-        return value
+        return response.read(limit + 1)
 
     def __ban_runtime_snapshot(self):
         result = self.__ban_runtime_request('/get_active_bans_runtime')
@@ -2277,9 +2311,9 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
         except Exception:
             return public.returnMsg(False, '站点不存在或 IP 格式不正确，未执行解除。')
         try:
-            url = ('http://127.0.0.1/remove_repeat_ban?site=' + quote(site, safe='')
+            url = ('/remove_repeat_ban?site=' + quote(site, safe='')
                    + '&ip=' + quote(ip, safe='') + '&reset_counts=' + reset)
-            result = self.__repeat_json(public.httpGet(url))
+            result = self.__repeat_json(self.__management_exchange(url))
             if type(result) is not dict or result.get('status') is not True:
                 raise RuntimeError('执行端未确认解除')
             rows = self.__repeat_ban_store().read_snapshot()['bans']
@@ -2902,11 +2936,10 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
         import stat
         static_rule_files = [
             'cn.json', 'scan_black.json', 'user_agent.json', 'user_agent_white.json',
-            'header.json', 'cookie.json', 'args.json', 'post.json', 'url.json', 'head_white.json'
+            'header.json', 'cookie.json', 'args.json', 'post.json', 'url.json', 'head_white.json',
+            'ip_white.json', 'url_white.json', 'url_black.json'
         ]
-        runtime_writable_files = [
-            'ip_black.json', 'ip_white.json', 'url_white.json', 'url_black.json'
-        ]
+        runtime_writable_files = ['ip_black.json']
         permission_issues = []
         checked_permissions = 0
         for name in static_rule_files + runtime_writable_files:
@@ -2914,17 +2947,21 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
             try:
                 info = os.lstat(path)
                 checked_permissions += 1
-                if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode):
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                     permission_issues.append(name + ':类型异常')
-                elif info.st_mode & 0o007:
+                elif info.st_mode & 0o002:
                     permission_issues.append(name + ':其他用户可写')
+                elif info.st_mode & 0o005:
+                    permission_issues.append(name + ':其他用户可读或执行')
+                elif name in static_rule_files and info.st_mode & 0o020:
+                    permission_issues.append(name + ':静态规则同组可写')
             except OSError:
                 permission_issues.append(name + ':无法读取')
         items.append(self.__safety_item(
             'rule_permissions',
             '规则文件权限',
             checked_permissions == len(static_rule_files + runtime_writable_files) and not permission_issues,
-            ('已检查规则文件 ' + str(checked_permissions) + ' 个，权限未发现其他用户可写。'
+            ('已检查规则文件 ' + str(checked_permissions) + ' 个，未发现异常的公开权限或静态规则同组写权限。'
              if not permission_issues else '规则权限需要复核：' + '；'.join(permission_issues[:8])),
             '静态规则应保持只读且不允许其他用户写入；运行数据仅允许面板和受管 Nginx 工作组写入。'
         ))
@@ -3193,10 +3230,10 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
 
     def __verify_runtime_unban(self, endpoint, ip=None):
         import ipaddress
-        result = json.loads(public.httpGet('http://127.0.0.1/' + endpoint))
+        result = self.__repeat_json(self.__management_exchange('/' + endpoint))
         if not isinstance(result, dict) or result.get('status') is not True:
             raise RuntimeError('执行端未确认解封')
-        remaining = json.loads(public.httpGet('http://127.0.0.1/get_btwaf_drop_ip'))
+        remaining = self.__repeat_json(self.__management_exchange('/get_btwaf_drop_ip'))
         if not isinstance(remaining, list):
             raise RuntimeError('无法核实执行端封禁列表')
         still_banned = bool(remaining) if ip is None else any(
@@ -3204,7 +3241,16 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
         if still_banned:
             raise RuntimeError('执行端仍存在封禁')
 
+    def __runtime_unban_preflight(self):
+        """Verify the loopback management endpoint before changing persistent bans."""
+        result = self.__repeat_json(self.__management_exchange('/get_btwaf_drop_ip'))
+        if not isinstance(result, list):
+            raise RuntimeError('运行时封禁读取失败')
+        return result
+
     def __unban_exact_ip(self, value):
+        if not self.__update_request_is_post():
+            return public.returnMsg(False, '解除封禁仅接受面板 POST 请求。')
         import ipaddress
         from urllib.parse import quote
         try:
@@ -3215,6 +3261,7 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
         except (ValueError, TypeError):
             return public.returnMsg(False, 'IP 格式错误')
         try:
+            self.__runtime_unban_preflight()
             if address.version == 4 and not self.remove_ip_black_exact(ip):
                 # Retry a prior partial save even when its exact rule is already absent.
                 self.__reload_panel_nginx()
@@ -3519,7 +3566,7 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                 tmp.append(get.ruleUri)
                 tmp.append(get.ruleValue)
                 if get.ruleName == 'url_tell': 
-                    self.__write_log('添加站点 [ '+get.siteName+' ] URI [ '+get.ruleUri+' ] 加密保护规则，参数名 [ '+get.ruleValue+' ]');
+                    self.__write_log('添加站点 [ '+get.siteName+' ] URI [ '+get.ruleUri+' ] 加密保护规则');
                     tmp.append(get.rulePass)
                 else:
                     self.__write_log('添加站点 [ '+get.siteName+' ] URI [ '+get.ruleUri+' ] 过滤规则 [ '+get.ruleValue+' ]');
@@ -3540,7 +3587,11 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
         site_rule = site_config[get.siteName][get.ruleName][index]
         del(site_config[get.siteName][get.ruleName][index])
         self.__write_site_config(site_config)
-        self.__write_log('删除站点 [ '+get.siteName+' ] [ '+get.ruleName+' ] 过滤规则 [ '+json.dumps(site_rule)+' ]');
+        if get.ruleName == 'url_tell':
+            detail = 'URI 加密保护规则'
+        else:
+            detail = '过滤规则 [' + self.__redact_log_text(json.dumps(site_rule, ensure_ascii=False)) + ']'
+        self.__write_log('删除站点 [ '+get.siteName+' ] [ '+get.ruleName+' ] ' + detail);
         return public.returnMsg(True,'删除成功!');
     
     def get_rule(self,get):
@@ -3642,6 +3693,12 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                 values.append('')
             if any(type(value) not in (str, int, float, bool, type(None)) for value in values):
                 return None
+            values[3] = self.__public_uri(values[3])
+            if drop_ip:
+                values[5] = self.__redact_log_text(values[5])
+            else:
+                values[4] = self.__public_user_agent(values[4])
+                values[6] = self.__redact_log_text(values[6])
             values = [html.escape('' if value is None else str(value), quote=True) for value in values]
             if drop_ip:
                 values[0], values[4] = numbers
@@ -3728,17 +3785,20 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
     
     def get_waf_drop_ip(self,get):
         try:
-            result = json.loads(public.httpGet('http://127.0.0.1/get_btwaf_drop_ip'))
-            if not isinstance(result, (dict, list)) or (isinstance(result, dict) and result.get('status') is False):
+            result = self.__repeat_json(self.__management_exchange('/get_btwaf_drop_ip'))
+            if not isinstance(result, list):
                 raise ValueError('runtime_unavailable')
             return result
         except:
-            return dict(status=False, code='runtime_unavailable', msg='运行时封禁读取失败，不能判断当前封禁状态。')
+            return dict(status=False, code='runtime_unavailable', msg='运行时封禁读取失败，请检查本机管理入口和密钥，不能判断当前封禁状态。')
     def remove_waf_drop_ip(self,get):
         return self.__unban_exact_ip(getattr(get, 'ip', ''))
     
     def clean_waf_drop_ip(self,get):
+        if not self.__update_request_is_post():
+            return public.returnMsg(False, '清理封禁仅接受面板 POST 请求。')
         try:
+            self.__runtime_unban_preflight()
             removed = 0
             store = self.__ban_store()
             if store:
@@ -3760,18 +3820,33 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
 
     def __public_uri(self, value):
         """Keep only a display path; query strings may contain tokens or form data."""
-        text = str(value or '')
-        text = re.sub(r'^https?://[^/]*', '', text, flags=re.I)
+        text = value if type(value) is str else ''
         text = text.split('?', 1)[0].split('#', 1)[0]
+        text = re.sub(r'^https?://[^/]*', '', text, flags=re.I)
         if not text:
             text = '/'
         if not text.startswith('/'):
             text = '/' + text
         return text[:2048]
 
+    def __redact_log_text(self, value):
+        if type(value) is not str:
+            return ''
+        # Earlier versions appended arbitrary request keys and values after this delimiter.
+        if 'url_tell' in value.lower():
+            return 'URI 加密保护规则操作（详情已隐藏）'
+        text = value.partition(' >> ')[0][:512]
+        return re.sub(r'(?is)(password|passwd|passcode|token|secret|authorization|cookie|credential|api[_-]?key)'
+                      r'(["\']?\s*[:=]\s*).*', r'\1\2[已隐藏]', text)
+
     def __public_user_agent(self, value):
         """Return a stable client category instead of the raw User-Agent string."""
-        ua = str(value or '').lower()
+        if type(value) is not str:
+            return '未知客户端'
+        if value in ('疑似爬虫', '已知 API 工具', '未知客户端') or re.fullmatch(
+                r'(?:未知)?浏览器 / (?:移动|桌面|未知)设备', value):
+            return value
+        ua = value.lower()
         if not ua:
             return '未知客户端'
         if any(token in ua for token in ('bot', 'spider', 'crawler')):
@@ -3939,7 +4014,7 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
             'uri': self.__safe_text(self.__public_uri(row[3])),
             'user_agent': self.__safe_text(self.__public_user_agent(row[4])),
             'rule_type': self.__safe_text(row[5]),
-            'rule': self.__safe_text(row[6]),
+            'rule': self.__safe_text(self.__redact_log_text(row[6])),
             'site': self.__safe_text(site),
             'date': self.__safe_text(date_str),
             'line_no': line_no
@@ -4169,7 +4244,7 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
         uri = str(self.__report_arg(get, 'uri', '') or '').strip().lower()
         ruleType = str(self.__report_arg(get, 'ruleType', '') or '').strip().lower()
         keyword = str(self.__report_arg(get, 'keyword', '') or '').strip().lower()
-        escape_guard = html.escape('', quote=True)
+        keyword = html.escape(keyword, quote=True)
 
         rows = []
         total = 0
@@ -4186,15 +4261,18 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
         has_more = False
         try:
             for row, offset, raw_line, site, matched_date in records:
-                source_text = (' '.join(str(x) for x in row) + ' ' + site).lower()
                 if not canonical and ip and str(row[1]) != ip:
                     continue
-                if uri and uri not in str(row[3]).lower():
+                if uri and uri not in self.__public_uri(row[3]).lower():
                     continue
                 if ruleType and ruleType != str(row[5]).lower():
                     continue
-                if keyword and (keyword + escape_guard) not in (source_text + escape_guard):
-                    continue
+                item = None
+                if keyword:
+                    item = self.__parse_waf_log_row(row, site, matched_date, 0, raw_line)
+                    fields = ('time', 'ip', 'method', 'uri', 'user_agent', 'rule_type', 'rule', 'site')
+                    if keyword not in ' '.join(item[field] for field in fields).lower():
+                        continue
                 total += 1
                 if total <= (p - 1) * page_size:
                     continue
@@ -4204,7 +4282,8 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                         continue  # The bounded sample was already read; count the remaining matches.
                     budget['partial'] = True
                     break
-                item = self.__parse_waf_log_row(row, site, matched_date, 0, raw_line)
+                if item is None:
+                    item = self.__parse_waf_log_row(row, site, matched_date, 0, raw_line)
                 item['offset'] = offset
                 rows.append(item)
         finally:
@@ -4409,7 +4488,7 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                 return public.returnMsg(False, '报表参数不正确。')
             history_only = (operation.__name__ in ('get_overview_report', 'get_report_dashboard_summary')
                             and str(getattr(get, 'history_only', '')) == '1')
-            namespace = 'security-history-only-v1' if history_only else 'security-v012-history'
+            namespace = 'security-v021-history-only' if history_only else 'security-v021-history'
             key = json.dumps([namespace, self.__path, operation.__name__,
                               time.strftime('%Y-%m-%d'), days, limit])
             force = str(getattr(get, 'force', '')).lower() in ('1', 'true')
@@ -4599,7 +4678,7 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                                 'time': self.__safe_text(row[0]),
                                 'site': self.__safe_text(site),
                                 'ip': self.__safe_text(ip),
-                                'uri': self.__safe_text(row[3]),
+                                'uri': self.__safe_text(self.__public_uri(row[3])),
                                 'rule_type': self.__safe_text(rule_type)
                             }
                             candidate = (row_ts, dynamics_sequence, item)
@@ -4774,7 +4853,7 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                 level, level_text = self.__notification_level(row[5])
                 items.append(dict(time=self.__safe_text(row[0]), level=level, level_text=level_text,
                                   site=self.__safe_text(site), ip=self.__safe_text(row[1]),
-                                  uri=self.__safe_text(row[3]), rule_type=self.__safe_text(row[5]),
+                                  uri=self.__safe_text(self.__public_uri(row[3])), rule_type=self.__safe_text(row[5]),
                                   message=self.__safe_text('请求触发 WAF 规则：' + str(row[5]))))
                 if len(items) > limit:
                     budget['partial'] = True
@@ -4792,7 +4871,7 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                         continue
                     items.append(dict(time=self.__safe_text(text), level='high', level_text='高',
                                       site=self.__safe_text(row[2]), ip=self.__safe_text(row[1]),
-                                      uri=self.__safe_text(row[3]), rule_type=self.__safe_text(row[5]),
+                                      uri=self.__safe_text(self.__public_uri(row[3])), rule_type=self.__safe_text(row[5]),
                                       message=self.__safe_text('封禁记录：' + str(row[5]))))
                 except (ValueError, TypeError, OverflowError):
                     continue
@@ -5197,7 +5276,7 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                     row = json.loads(line)
                     if type(row) is not list or len(row) < 6:
                         continue
-                    uri, rule_type = str(row[3]).strip(), str(row[5]).strip() or 'unknown'
+                    uri, rule_type = self.__public_uri(row[3]).strip(), str(row[5]).strip() or 'unknown'
                     if not uri:
                         continue
                     uri_counts[uri] += 1
@@ -5245,11 +5324,6 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
         except Exception:
             return public.returnMsg(False, '封禁写入或生效未确认，可能已部分处理，请检查后重试')
         self.__write_drop_ip_entry(ip, drop_time=TEMP_BAN_SECONDS, reason='manual_temp')
-        # 同时通知 nginx shared memory
-        try:
-            public.httpGet('http://127.0.0.1/get_btwaf_drop_ip')
-        except:
-            pass
         self.__write_log('封禁 IP [ ' + ip + ' ] 8小时')
         return public.returnMsg(True, ip + ' 已封禁 8 小时')
 
@@ -5287,6 +5361,8 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
         data['page'] = page.GetPage(info, '1,2,3,4,5,8');
         data['data'] = public.M('logs').where('type IN (?,?,?)', self.__log_types).order('id desc').limit(
             str(page.SHIFT) + ',' + str(page.ROW)).field('log,addtime').select();
+        for row in data['data']:
+            row['log'] = self.__redact_log_text(row.get('log'))
         return data;
 
             
@@ -6102,4 +6178,4 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
             raise RuntimeError('站点配置保存或生效失败，已恢复原站点配置并核实重载。') from failure
     
     def __write_log(self,msg):
-        public.WriteLog(self.__log_types[0],msg)
+        public.WriteLog(self.__log_types[0],self.__redact_log_text(msg))

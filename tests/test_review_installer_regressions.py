@@ -12,8 +12,8 @@ import unittest
 from unittest import mock
 
 import update_service as updater
-import test_offline_installer as offline
-import test_update_service as online
+from tests import test_offline_installer as offline
+from tests import test_update_service as online
 
 
 @contextmanager
@@ -347,6 +347,11 @@ exec(source)
             (t.runtime / 'rule').chmod(0o777)
             blacklist = t.runtime / 'rule/ip_black.json'
             blacklist.chmod(0o666)
+            # An older installation gave the worker ownership of the policy lists.
+            for name in ('ip_white', 'url_white', 'url_black'):
+                path = t.runtime / 'rule' / (name + '.json')
+                os.chown(path, account.pw_uid, account.pw_gid)
+                path.chmod(0o660)
             original = blacklist.read_bytes()
             dump = t.root / 'nginx-dump.txt'
             t.write(dump, 'user www;\n' + dump.read_text())
@@ -365,6 +370,15 @@ exec(source)
             self.assertEqual(sum('-s reload' in call for call in t.calls()), 1)
             self.assertEqual(blacklist.read_bytes(), original)
             self.assertEqual(blacklist.stat().st_uid, account.pw_uid)
+            self.assertEqual(stat.S_IMODE((t.runtime / 'rule/ip_black.json.lock').stat().st_mode), 0o660)
+            self.assertEqual(stat.S_IMODE((t.runtime / 'rule').stat().st_mode), 0o1770)
+            metadata = json.loads((Path(t.status()['runtime_backup']) / 'storage-migration.json').read_text())
+            self.assertEqual(metadata[str(t.runtime / 'rule/ip_white.json')]['uid'], account.pw_uid)
+            self.assertEqual(metadata[str(t.runtime / 'rule/ip_white.json')]['mode'], 0o660)
+            for name in set(offline.RULE_FIXTURES) - {'ip_black'}:
+                info = (t.runtime / 'rule' / (name + '.json')).stat()
+                self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)),
+                                 (0, account.pw_gid, 0o640), name)
             for relative, mode in (('.repeat-bans', 0o700), (offline.REPEAT_JSON, 0o600), (offline.REPEAT_LOCK, 0o600)):
                 info = (t.runtime / relative).stat()
                 self.assertEqual((info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)),
@@ -377,6 +391,18 @@ os.setgroups([])
 os.setgid(int(sys.argv[3]))
 os.setuid(int(sys.argv[2]))
 assert not os.access(root, os.W_OK)
+assert os.access(root / 'drop_ip.log', os.W_OK)
+for key in sys.argv[4:]:
+    rule = root / 'rule' / (key + '.json')
+    assert rule.read_bytes()
+    assert os.access(rule, os.W_OK) == (key == 'ip_black'), key
+    if key != 'ip_black':
+        try:
+            rule.rename(rule.with_suffix('.moved'))
+        except PermissionError:
+            pass
+        else:
+            raise AssertionError('worker could replace static rule: ' + key)
 repeat = root / '.repeat-bans'
 with (repeat / '.repeat-bans.lock').open('r+b'):
     temporary = repeat / '.fixture'
@@ -392,7 +418,7 @@ for name in ('rule/ip_black.json', '.statistics/total.json'):
         os.replace(temporary, root / name)
 '''
             result = subprocess.run([sys.executable, '-B', '-c', script, str(t.runtime),
-                                     str(account.pw_uid), str(account.pw_gid)],
+                                     str(account.pw_uid), str(account.pw_gid), *offline.RULE_FIXTURES],
                                     cwd=offline.PLUGIN_SOURCE,
                                     capture_output=True, text=True, timeout=10)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -551,6 +577,61 @@ for name in ('rule/ip_black.json', '.statistics/total.json'):
             self.assertEqual(target.read_bytes(), data)
             self.assertEqual(target.stat().st_ino, external_ino)
 
+    @unittest.skipUnless(os.name == 'posix', 'Creating symlinks requires Windows privileges')
+    def test_policy_recovery_links_are_not_followed_or_treated_as_missing(self):
+        for parent in (True, False):
+            with self.subTest(parent=parent), fixture(offline.OfflineInstallerTest) as t:
+                directory = t.runtime / '.policy-recovery'
+                outside = t.root / 'empty'
+                outside.mkdir()
+                if parent:
+                    link = directory
+                    link.symlink_to(outside, target_is_directory=True)
+                else:
+                    directory.mkdir()
+                    link = directory / 'pending.json'
+                    link.symlink_to(outside / 'missing')
+                transport = mock.Mock(return_value=b'[]')
+                service = updater.UpdateService(t.plugin, test_mode=True, transport=transport)
+                self.assertFalse(service.start('v0.1.22')['status'])
+                transport.assert_not_called()
+                self.assertNotEqual(t.run_installer().returncode, 0)
+                self.assertEqual(t.status().get('diagnostic_code'), 'policy_recovery')
+                self.assertFalse(t.calls())
+                self.assertTrue(link.is_symlink())
+                self.assertFalse(list(outside.iterdir()))
+
+    def test_policy_recovery_appearing_in_rollback_test_blocks_old_runtime_reload(self):
+        with fixture(offline.OfflineInstallerTest) as t:
+            t.write(t.nginx, offline.MOCK_NGINX.replace('    -t)', '''    -t)
+        if $candidate; then touch "$root/rollback"; exit 1; fi
+        if [ -f "$root/rollback" ]; then
+            mkdir "$root/www/server/free_waf/.policy-recovery"
+            printf pending > "$root/www/server/free_waf/.policy-recovery/pending.json"
+        fi'''))
+            self.assertNotEqual(t.run_installer().returncode, 0)
+            self.assertFalse(any('-s reload' in call for call in t.calls()), t.calls())
+            self.assertEqual((t.runtime / '.policy-recovery/pending.json').read_bytes(), b'pending')
+            self.assertNotEqual(t.status()['rollback'], 'restored')
+
+    def test_policy_recovery_freezes_domestic_journal_and_migrated_files(self):
+        with fixture(offline.DomesticInstallerTest) as t:
+            t.write(t.nginx, offline.MOCK_NGINX.replace('    -t)', '''    -t)
+        if $candidate; then
+            cp "$root/www/server/free_waf/config.json" "$root/before-failure"
+            mkdir "$root/www/server/free_waf/.policy-recovery"
+            printf pending > "$root/www/server/free_waf/.policy-recovery/pending.json"
+            exit 1
+        fi'''))
+            self.assertNotEqual(t.run_installer().returncode, 0)
+            self.assertEqual(t.status()['data_rollback'], 'conflict_or_failed')
+            journal = t.runtime / t.status()['data_migration_backup'] / 'compatibility-migration.json'
+            self.assertEqual(json.loads(journal.read_text())['state'], 'applying')
+            self.assertEqual((t.runtime / 'config.json').read_bytes(), (t.root / 'before-failure').read_bytes())
+            self.assertTrue((t.runtime / 'rule/header.json').exists())
+            self.assertEqual((t.runtime / '.policy-recovery/pending.json').read_bytes(), b'pending')
+            self.assertFalse(any('-s reload' in call for call in offline.OfflineInstallerTest.calls(t)))
+
     def test_lagrange_offline_refuses_tampered_backup_without_reload(self):
         with fixture(offline.OfflineInstallerTest) as t:
             needle = 'if $candidate && [ -e "$root/fail-candidate-test" ]; then exit 1; fi'
@@ -600,24 +681,24 @@ exec(source)
                 'install.sh': (t.plugin / 'install.sh').read_bytes(),
                 'init.lua': offline.NEW_LUA.encode(),
                 'ban_store.py': (t.plugin / 'ban_store.py').read_bytes(),
-                'info.json': b'{"name":"free_waf","versions":"0.1.20"}',
+                'info.json': b'{"name":"free_waf","versions":"0.1.21"}',
             })
             package.payload = payload
             package.configure_release()
-            release = json.loads(json.dumps(package.release).replace('0.1.1', '0.1.20'))
-            asset = online.ASSET.replace('0.1.1', '0.1.20')
+            release = json.loads(json.dumps(package.release).replace('0.1.1', '0.1.21'))
+            asset = online.ASSET.replace('0.1.1', '0.1.21')
             checksums = (hashlib.sha256(payload).hexdigest() + '  ' + asset + '\n').encode()
             release['assets'][1]['size'] = len(checksums)
-            download = updater.DOWNLOAD_URL + 'v0.1.20/'
+            download = updater.DOWNLOAD_URL + 'v0.1.21/'
             responses = {
                 updater.API_URL + '?per_page=100': json.dumps([release]).encode(),
-                updater.API_URL + '/tags/v0.1.20': json.dumps(release).encode(),
+                updater.API_URL + '/tags/v0.1.21': json.dumps(release).encode(),
                 download + asset: payload, download + 'SHA256SUMS': checksums,
             }
         t.write_json(t.plugin / 'info.json', {'name': 'free_waf', 'versions': '0.1.7'})
         service = updater.UpdateService(t.plugin, test_mode=True,
             transport=lambda url, **kwargs: responses[url], spawn=lambda *a, **k: mock.Mock(pid=123456))
-        started = service.start('v0.1.20')
+        started = service.start('v0.1.21')
         self.assertTrue(started['status'], started)
         return service, started['job_id']
 
@@ -630,6 +711,44 @@ exec(source)
             self.assertEqual(t.status()['task_id'], job_id)
             self.assertIsInstance(t.status()['runtime_write'], dict)
             self.assertEqual((t.runtime / 'init.lua').read_text(), offline.NEW_LUA)
+            self.assertFalse((t.plugin / '.gpt-firewall-install.lock').exists())
+
+    @unittest.skipUnless(os.name == 'posix', 'Authenticated descriptor inheritance requires POSIX')
+    def test_policy_recovery_nested_failure_cannot_reload_from_either_process(self):
+        with fixture(offline.OfflineInstallerTest) as t:
+            t.write(t.nginx, offline.MOCK_NGINX.replace('    -t)', '''    -t)
+        if $candidate; then
+            mkdir "$root/www/server/free_waf/.policy-recovery"
+            printf pending > "$root/www/server/free_waf/.policy-recovery/pending.json"
+        fi'''))
+            service, job_id = self.real_update(t)
+            result = service.run_job(job_id)
+            self.assertFalse(result['status'], result)
+            self.assertEqual(result['job']['installer']['diagnostic_code'], 'policy_recovery')
+            self.assertEqual(result['job']['rollback']['state'], 'failed')
+            self.assertFalse(any('-s reload' in call for call in t.calls()), t.calls())
+            self.assertEqual((t.runtime / 'init.lua').read_text(), offline.OLD_LUA)
+            self.assertEqual((t.runtime / '.policy-recovery/pending.json').read_bytes(), b'pending')
+            self.assertFalse((t.plugin / '.gpt-firewall-install.lock').exists())
+
+    @unittest.skipUnless(os.name == 'posix', 'Authenticated descriptor inheritance requires POSIX')
+    def test_nested_preflight_failure_preserves_corrupt_snapshot_and_restores_plugin(self):
+        with fixture(offline.OfflineInstallerTest) as t:
+            target = t.runtime / 'manual_site_bans.json'
+            body = b'{"secret-fixture":'
+            target.write_bytes(body)
+            service, job_id = self.real_update(t)
+            before = {p: p.read_bytes() for p in (t.plugin / 'info.json', t.plugin / 'index.html',
+                                                   t.runtime / 'init.lua', target)}
+            result = service.run_job(job_id)
+            self.assertFalse(result['status'], result)
+            detail = service.status()['job']['installer']
+            self.assertEqual(detail['stage'], 'preflight')
+            self.assertEqual(detail['diagnostic_code'], 'invalid_json')
+            self.assertEqual(detail['resource'], target.name)
+            self.assertNotIn('secret-fixture', json.dumps(result))
+            self.assertEqual({p: p.read_bytes() for p in before}, before)
+            self.assertFalse(t.calls())
             self.assertFalse((t.plugin / '.gpt-firewall-install.lock').exists())
 
     @unittest.skipUnless(os.name == 'posix', 'Authenticated descriptor inheritance requires POSIX')

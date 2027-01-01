@@ -65,7 +65,11 @@ local function fixture(kernel)
     env.is_ngx_match = function() return false end
     env.is_json_request = function() return f.is_json or false end
     env.write_log, env.return_html = function() end, function() f.blocked = true end
-    env.write_to_file, env.is_site_config = function() return true end, function() return true end
+    env.write_to_file, env.is_site_config = function(logstr)
+        f.log_rows = f.log_rows or {}
+        f.log_rows[#f.log_rows + 1] = logstr
+        return true
+    end, function() return true end
     env.ip, env.request_uri, env.retry_cycle = '192.0.2.1', '/form', 60
     env.repeat_ban_clear = function() return true end
     env.registration_state_ambiguous = function() return false end
@@ -184,6 +188,7 @@ local function fixture(kernel)
     local helpers = {'request_context','request_context_snapshot','request_context_restore',
         'read_file','read_file_body','write_file','runtime_file_stat','runtime_lock_metadata','repeat_ban_ffi','repeat_ban_lock','repeat_ban_unlock',
         'runtime_atomic_write','with_ip_black_lock','total_log_path','total_log_warning','total_log_schedule',
+        'safe_log_path','safe_log_agent','safe_log_rule',
         'total_log_flush','total_log_worker_init','inc_log','scan_abuse_policy','scan_abuse_target','scan_abuse_event','write_log','get_boundary','is_form_request','read_request_body','post','url_rule_ex','add_ip_black_exact',
         'is_runtime_ban_ipv4','is_runtime_ban_ip','endpoint_normalize_ip','cc_state_identity','clear_cc_state',
         'remove_permanent_ban_ip','clean_btwaf_drop_ip'}
@@ -542,6 +547,20 @@ check('R08 actual write_log cannot prevent the configured blocking response', fu
         assert(ok and result==true and f.blocked, failure..' changed protection result')
         assert(pcall(function() f:flush() end))
     end
+end)
+check('R09 write logs remove query values and matched secret values', function()
+    local f=fixture(); f.env.config.log=true
+    f.env.request_uri='/login?token=top-secret&password=hidden'
+    f.env.ngx.var.uri='/login'
+    f.env.ngx.var.http_user_agent='curl/8.0 Authorization: Bearer ua-secret'
+    f.env.error_rule='pattern >> field-secret:body-secret'
+    f.env.write_log('post','regular')
+    assert(#f.log_rows==1)
+    local row=json.decode((f.log_rows[1]:gsub('\n$','')))
+    assert(row[4]=='/login' and row[5]=='已知 API 工具' and row[7]=='pattern')
+    assert(f.env.safe_log_path('/'..string.rep('a',2046)..'中')=='/'..string.rep('a',2046))
+    assert(f.env.safe_log_agent('Chrome/111 Android sample')=='浏览器 / 移动设备')
+    assert(f.env.safe_log_agent('Robot/1 sample')=='疑似爬虫')
 end)
 for _,message in ipairs(failures) do print('FAIL '..message) end
 print('review_runtime_checks='..checks..' failures='..#failures..' isolated_fixture=true')

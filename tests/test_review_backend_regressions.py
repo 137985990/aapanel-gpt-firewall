@@ -382,6 +382,13 @@ class ReviewBackendRegressionTest(unittest.TestCase):
             results = [self.backend.get_gl_logs(Args(tojs='free_waf.get_gl_table_page'))]
             results.extend(self.backend.get_gl_logs(Args(p=str(page), tojs='free_waf.get_gl_table_page'))
                            for page in (2, 3))
+            legacy = '删除站点 [ fixture.example ] [ url_tell ] 过滤规则 [ ["/login", "query", "old-secret"] ]'
+            connection.execute('UPDATE logs SET log=? WHERE id=27', (legacy,))
+            sanitized = self.backend.get_gl_logs(Args(tojs='free_waf.get_gl_table_page'))
+            self.assertNotIn('old-secret', json.dumps(sanitized))
+            self.assertIn('已隐藏', sanitized['data'][0]['log'])
+            self.assertEqual(connection.execute('SELECT log FROM logs WHERE id=27').fetchone()[0], legacy)
+            pages.pop()
         self.assertEqual([page['count'] for page in pages], [27, 27, 27])
         self.assertEqual([page['p'] for page in pages], [1, 2, 3])
         self.assertTrue(all(page['row'] == 12 and page['return_js'] == 'free_waf.get_gl_table_page'
@@ -789,6 +796,53 @@ class ReviewBackendRegressionTest(unittest.TestCase):
             with self.subTest(row=row):
                 self.assertFalse(self.bundle({'post': [row]})['status'])
                 self.assertEqual(self.read('rule/post.json'), [])
+
+    def test_operation_logs_redact_password_like_values(self):
+        self.backend.get_site_config = Mock(return_value={
+            'fixture.example': {'url_tell': []}})
+        self.backend._free_waf_main__write_site_config = Mock()
+        self.assertTrue(self.backend.add_site_rule(types.SimpleNamespace(
+            siteName='fixture.example', ruleName='url_tell', ruleUri='/login',
+            ruleValue='token', rulePass='do-not-log'))['status'])
+        message = self.public.WriteLog.call_args[0][1]
+        self.assertNotIn('do-not-log', message)
+        self.assertNotIn('token', message)
+        self.assertTrue(self.backend.remove_site_rule(types.SimpleNamespace(
+            siteName='fixture.example', ruleName='url_tell', index=0))['status'])
+        self.assertNotIn('do-not-log', self.public.WriteLog.call_args[0][1])
+        self.assertNotIn('raw-data', self.backend._free_waf_main__redact_log_text('AuThOrIzAtIoN: Bearer raw-data'))
+
+    def test_legacy_log_display_redacts_query_and_raw_user_agent(self):
+        row = ['2026-10-24 01:02:03', '192.0.2.1', 'POST',
+               '/login?token=do-not-show', 'curl/8.0 token=ua-secret', 'post',
+               'password:body-secret']
+        displayed = self.backend._free_waf_main__legacy_display_log_row(row, False)
+        for secret in ('do-not-show', 'ua-secret', 'body-secret'):
+            self.assertNotIn(secret, json.dumps(displayed))
+        self.assertEqual(displayed[3], '/login')
+        self.assertEqual(displayed[4], '已知 API 工具')
+        row[4] = '浏览器 / 移动设备'
+        self.assertEqual(self.backend._free_waf_main__legacy_display_log_row(row, False)[4], row[4])
+        row[6] = {'secret': 'invalid-object'}
+        self.assertIsNone(self.backend._free_waf_main__legacy_display_log_row(row, False))
+
+    def test_history_search_detail_and_summary_never_use_request_secrets(self):
+        row = ['2026-10-24 12:00:00', '192.0.2.1', 'POST', '/login?query-secret',
+               'curl/8 ua-secret', 'post', 'pattern >> field-secret:payload-secret', 'extra-secret']
+        params = types.SimpleNamespace(days=1, history_only='1', force='1')
+        with self.log_environment({'fixture.example_2026-10-24.log': [row]}):
+            detail = self.backend.get_report_http_detail(types.SimpleNamespace(
+                siteName='fixture.example', date='2026-10-24', offset=0))
+            self.assertEqual(detail['data']['rule'], 'pattern')
+            self.assertEqual(self.backend.get_report_search(params)['rows'][0]['uri'], '/login')
+            for field in ('keyword', 'uri'):
+                result = self.backend.get_report_search(types.SimpleNamespace(days=1, **{field: 'secret'}))
+                self.assertEqual(result['total'], 0)
+            for endpoint in (self.backend.get_overview_report, self.backend.get_report_dashboard_summary,
+                             self.backend.get_uri_stats, self.backend.get_defense_notifications):
+                result = endpoint(params)
+                self.assertIn('/login', json.dumps(result), endpoint.__name__)
+                self.assertNotIn('secret', json.dumps(result), endpoint.__name__)
 
     def test_bundle_validates_every_file_before_any_write(self):
         result = self.bundle({'url_white': ['^/public$'], 'post': 'bad'})

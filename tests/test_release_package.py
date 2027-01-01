@@ -24,8 +24,8 @@ class ReleasePackageTest(unittest.TestCase):
         self.builder = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.builder)
 
-    def test_v020_packages_local_services_and_regressions(self):
-        self.assertEqual(self.builder.VERSION, '0.1.20')
+    def test_current_package_includes_local_services_and_regressions(self):
+        self.assertEqual(self.builder.VERSION, '0.1.21')
         for name in ('website_statistics.py', 'update_service.py', 'docs/UPDATES.md'):
             self.assertIn(name, self.builder.PLUGIN_FILES)
         for name in ('tests/test_website_statistics.py', 'tests/test_update_service.py',
@@ -44,6 +44,12 @@ class ReleasePackageTest(unittest.TestCase):
         available = {p.relative_to(ROOT).as_posix() for p in (ROOT / 'tests').glob('test_*.js')}
         self.assertEqual(selected, available)
         self.assertTrue(selected.issubset(self.builder.SOURCE_FILES))
+
+    def test_ci_uploads_current_upgrade_and_checksum_together(self):
+        workflow = (ROOT / 'tools/ci-template.yml').read_text(encoding='utf-8')
+        self.assertIn('        with:\n          name: aapanel-gpt-firewall-' + self.builder.VERSION
+                      + '-upgrade\n          path: |\n            dist/ci/*.zip\n            dist/ci/SHA256SUMS',
+                      workflow)
 
     def test_release_archive_matches_the_updaters_managed_files(self):
         spec = importlib.util.spec_from_file_location('release_update_service', ROOT / 'update_service.py')
@@ -113,7 +119,7 @@ class ReleasePackageTest(unittest.TestCase):
                 self.assertEqual(set(names), {'free_waf/' + name for name in self.builder.PLUGIN_FILES})
                 self.assertTrue(all('..' not in name.split('/') and not name.startswith('/') for name in names))
                 metadata = json.loads(archive.read('free_waf/info.json'))
-                self.assertEqual(metadata['versions'], '0.1.20')
+                self.assertEqual(metadata['versions'], '0.1.21')
                 self.assertIn('install.sh', ' '.join(names))
             self.assertTrue((output / 'SHA256SUMS').is_file())
 

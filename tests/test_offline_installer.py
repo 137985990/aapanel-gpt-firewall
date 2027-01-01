@@ -1,8 +1,10 @@
 import ast
+import ipaddress
 import json
 import hashlib
 import os
 from pathlib import Path
+import re
 import shutil
 import stat
 import subprocess
@@ -58,10 +60,15 @@ def repeat_snapshot(revision='a'):
     return (json.dumps(dict(bans=[row], revision=revision * 32, version=1), indent=2) + '\r\n').encode()
 
 
+def manual_snapshot(**changes):
+    row = dict(site='fixture.invalid', ip='192.0.2.18', started_at=1000,
+               expires_at=1060, duration=60, reason='risk_advice', evidence_hash='e' * 64)
+    row.update(changes)
+    return (json.dumps(dict(version=1, revision='a' * 32, entries=[row]), indent=2) + '\r\n').encode()
+
+
 class PublishedSourceFingerprintTest(unittest.TestCase):
     def test_migration_and_panel_agree_on_repeat_snapshot_schema(self):
-        import ipaddress
-        import re
         from ban_store import BanEscalationStore
         source = (PLUGIN_SOURCE / 'install.sh').read_text(encoding='utf-8')
         helper = ast.parse(source.split("<<'PY'\n", 1)[1].split('\nPY\n', 1)[0])
@@ -76,6 +83,7 @@ class PublishedSourceFingerprintTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / 'snapshot'
             for edit, valid in (({}, True), ({'reason': 'scan_abuse'}, True),
+                                ({'reason': 'login_failure'}, True), ({'reason': 'unknown'}, False),
                                 ({'ip': '2001:db8::1'}, True), ({'site': 'a..b'}, False),
                                 ({'duration': 60.0}, False), ({'ip': '2001:0db8::1'}, False),
                                 ({'trigger_count': 1}, False), ({'path': '/bad?query'}, False)):
@@ -112,31 +120,113 @@ class PublishedSourceFingerprintTest(unittest.TestCase):
                 ('0.1.13', '16305a27aae3f912e2c31a4828c3a3fb075ccc9115aea51232e62774f647dada'),
                 ('0.1.14', 'bf0c2913ada5bfbd791e8e8921c6955ba7d43378ea851d2e953e66522e779271'),
                 ('0.1.15', '18b2fa4fb466c55ad28d36cef0f23fe1619affea69845c58bdfaccfe6c349920'),
-            ('0.1.16', 'fd7e9738c0f5067bbe8c4ecf95cb0689bbb2f3c7bbfd9bd65aa6d446b8242ab6'),
-            ('0.1.18', 'c889f2bf8d2339190196af0d31e8083e269a4420b3f2af349bdc9d8b82c039b5'),
-            ('0.1.19', 'd2b5871637ec6b9dd079968a68e0498e7b340b7956f50bdb5927fa5067c49830')):
+                ('0.1.16', 'fd7e9738c0f5067bbe8c4ecf95cb0689bbb2f3c7bbfd9bd65aa6d446b8242ab6'),
+                ('0.1.18', 'c889f2bf8d2339190196af0d31e8083e269a4420b3f2af349bdc9d8b82c039b5'),
+                ('0.1.19', 'd2b5871637ec6b9dd079968a68e0498e7b340b7956f50bdb5927fa5067c49830'),
+                ('0.1.20', '68649af2045bfff6f504bb7e5141d45f5baaf4014e8db54bb0b81a15dd507682')):
             with self.subTest(version=version):
                 self.assertIn(digest, fingerprints)
         # Exact init.lua digest from the deployed v0.1.17 package.
         self.assertIn('0e76a60a773ff274e04915528581e1674ac3f15c1c73fe75001bb415bc3a0e4d',
                       fingerprints)
 
-    def test_manual_site_ban_backup_rejects_replacement_between_read_and_identity_check(self):
+    def manual_helpers(self):
         source = (PLUGIN_SOURCE / 'install.sh').read_text(encoding='utf-8')
         helper = ast.parse(source.split("<<'PY'\n", 1)[1].split('\nPY\n', 1)[0])
         selected = [
             node for node in helper.body
             if (isinstance(node, (ast.ClassDef, ast.FunctionDef))
                 and getattr(node, 'name', '') in {
-                    'CheckError', 'sync_directory', 'save_journal', 'backup_manual_site_bans'
+                    'CheckError', 'sync_directory', 'save_journal', 'backup_manual_site_bans',
+                    'check_manual_bytes', 'read_manual_site_bans'
                 })
         ]
-        module = ast.Module(body=selected, type_ignores=[])
+        module = ast.parse('')
+        module.body = selected
         context = dict(
             os=os, stat=stat, hashlib=hashlib, tempfile=tempfile, json=json, Path=Path,
+            ipaddress=ipaddress, re=re,
             resources={'manual_site_bans.json', 'manual_site_bans.json.lock', 'runtime_directory'},
         )
         exec(compile(module, '<installer-helper>', 'exec'), context)
+        return context
+
+    def test_manual_backup_agrees_with_panel_without_rewriting_records(self):
+        from ban_store import ScopedBanStore
+        context = self.manual_helpers()
+        valid = manual_snapshot()
+        record = json.loads(valid)['entries'][0]
+        two_sites = json.loads(valid)
+        two_sites['entries'].append(dict(record, site='other.invalid'))
+        duplicate = json.loads(valid)
+        duplicate['entries'].append(record)
+        invalid = (
+            b'', b'\xff', b'{' * 2000, b'{}', json.dumps(duplicate).encode(),
+            valid.replace(b'"entries":', b'"entri\\u0065s": [], "entries":'),
+            valid.replace(b'"site":', b'"site":"other.invalid", "site":'),
+            valid.replace(b'"version": 1', b'"version": true'),
+            valid.replace(b'a' * 32, b'x' * 32),
+            manual_snapshot(site='a..b'), manual_snapshot(ip='::ffff:c000:212'),
+            manual_snapshot(ip='2001:0db8::1'), manual_snapshot(reason='cc'),
+            manual_snapshot(duration=60.0), manual_snapshot(expires_at=1061),
+            manual_snapshot(duration=59, expires_at=1059), manual_snapshot(evidence_hash='bad'),
+            manual_snapshot(duration=315360001, expires_at=315361001),
+            manual_snapshot(extra=True), manual_snapshot(started_at=True, expires_at=61),
+            manual_snapshot(started_at=9007199254740932, expires_at=9007199254740992),
+            manual_snapshot(ip='fe80::1%eth0'), manual_snapshot(site=None),
+            valid.replace(b'"entries": [', b'"entries": {}, "extra": ['),
+        )
+        accepted = (valid, json.dumps(two_sites).encode(),
+                    manual_snapshot(ip='2001:db8::1', duration=315360000, expires_at=315361000))
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory) / 'runtime'
+            runtime.mkdir()
+            source = runtime / 'manual_site_bans.json'
+            for i, body in enumerate(accepted + invalid):
+                with self.subTest(index=i):
+                    backup = runtime / ('.gpt-firewall-backup.' + str(i))
+                    backup.mkdir()
+                    source.write_bytes(body)
+                    source.chmod(0o600)
+                    if i < len(accepted):
+                        self.assertEqual(ScopedBanStore(source).snapshot(), json.loads(body))
+                        context['backup_manual_site_bans'](runtime, backup)
+                        self.assertEqual((backup / source.name).read_bytes(), body)
+                    else:
+                        with self.assertRaises(ValueError):
+                            ScopedBanStore(source).snapshot()
+                        with self.assertRaises(context['CheckError']) as raised:
+                            context['backup_manual_site_bans'](runtime, backup)
+                        self.assertEqual(raised.exception.resource, source.name)
+                        self.assertFalse((backup / 'manual_site_bans.manifest.json').exists())
+                    self.assertEqual(source.read_bytes(), body)
+
+    def test_preflight_guard_rejects_appearing_disappearing_or_replaced_files(self):
+        context = self.manual_helpers()
+        read = context['read_manual_site_bans']
+        with tempfile.TemporaryDirectory() as directory:
+            runtime = Path(directory)
+            for name in ('manual_site_bans.json', 'manual_site_bans.json.lock'):
+                target = runtime / name
+                _, missing = read(runtime)
+                target.write_bytes(manual_snapshot() if name.endswith('.json') else b'')
+                with self.assertRaises(context['CheckError']) as created:
+                    read(runtime, missing)
+                self.assertEqual(created.exception.resource, name)
+                _, original = read(runtime)
+                replacement = runtime / 'replacement'
+                replacement.write_bytes(target.read_bytes())
+                os.replace(str(replacement), str(target))
+                with self.assertRaises(context['CheckError']) as replaced:
+                    read(runtime, original)
+                self.assertEqual(replaced.exception.code, 'migration_conflict')
+                target.unlink()
+                with self.assertRaises(context['CheckError']) as deleted:
+                    read(runtime, original)
+                self.assertEqual(deleted.exception.code, 'migration_conflict')
+
+    def test_manual_site_ban_backup_rejects_replacement_between_read_and_identity_check(self):
+        context = self.manual_helpers()
         with tempfile.TemporaryDirectory() as directory:
             runtime = Path(directory) / 'runtime'
             runtime.mkdir()
@@ -222,7 +312,7 @@ class OfflineInstallerTest(unittest.TestCase):
             self.write(self.plugin / name, "# imported backend; prior version unavailable\n")
         shutil.copyfile(str(PLUGIN_SOURCE / 'ban_store.py'), str(self.plugin / 'ban_store.py'))
         self.write(self.plugin / "index.html", "<html>already imported UI</html>\n")
-        self.write_json(self.plugin / "info.json", {"name": "free_waf", "versions": "0.1.20"})
+        self.write_json(self.plugin / "info.json", {"name": "free_waf", "versions": "0.1.21"})
         self.write_json(self.plugin / "rule.json", ["scanner_signature"])
         self.write(self.runtime / "init.lua", OLD_LUA)
         self.write(self.runtime / "waf.lua", "run_btwaf()\n")
@@ -309,6 +399,17 @@ class OfflineInstallerTest(unittest.TestCase):
                 and '.statistics' not in p.parts and p.name not in ('ip_black.json.lock', '.endpoint-policy.lock')
                 and p not in (self.runtime / REPEAT_JSON, self.runtime / REPEAT_LOCK)}
 
+    def assert_storage_prepared(self, before):
+        # Only managed permissions change; contents and mtimes must still match.
+        expected = dict(before)
+        if os.name == 'posix':
+            modes = {'rule/' + key + '.json': 0o640 for key in RULE_FIXTURES}
+            modes.update({'rule/ip_black.json': 0o660, 'drop_ip.log': 0o660})
+            for relative, mode in modes.items():
+                name = str((self.runtime / relative).relative_to(self.root))
+                expected[name] = (*before[name][:2], mode)
+        self.assertEqual(self.state_snapshot(), expected)
+
     def assert_failed_without_runtime_change(self, result, before):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.status()["status"], "failed")
@@ -323,11 +424,11 @@ class OfflineInstallerTest(unittest.TestCase):
         result = self.run_installer()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.runtime / "init.lua").read_text(encoding="utf-8"), NEW_LUA)
-        self.assertEqual(self.state_snapshot(), before)
+        self.assert_storage_prepared(before)
         self.assertEqual((self.plugin / "free_waf_main.py").read_bytes(), backend)
         status = self.status()
         self.assertEqual(status["status"], "success")
-        self.assertEqual(status["version"], "0.1.20")
+        self.assertEqual(status["version"], "0.1.21")
         self.assertEqual(status["plugin_name"], "free_waf")
         self.assertTrue(status["waf_active"])
         self.assertTrue(status["runtime_changed"])
@@ -353,7 +454,7 @@ class OfflineInstallerTest(unittest.TestCase):
         result = self.run_installer()
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.state_snapshot(), before)
+        self.assert_storage_prepared(before)
         status = self.status()
         self.assertIsInstance(status.get('manual_site_ban_backup'), str)
         backup = self.runtime / status['manual_site_ban_backup']
@@ -391,6 +492,101 @@ class OfflineInstallerTest(unittest.TestCase):
             'manual_site_bans.json': {'existed': False},
             'manual_site_bans.json.lock': {'existed': False},
         })
+
+    def test_policy_recovery_blocks_preflight_without_reading_or_replacing_state(self):
+        pending = self.runtime / '.policy-recovery/pending.json'
+        self.write(pending, 'private-unfinished-policy')
+        before = self.state_snapshot()
+        inode = pending.stat().st_ino
+        result = self.run_installer()
+        self.assert_failed_without_runtime_change(result, before)
+        self.assertEqual(pending.stat().st_ino, inode)
+        status = self.status()
+        self.assertEqual(status['stage'], 'preflight')
+        self.assertEqual(status.get('diagnostic_code'), 'policy_recovery')
+        self.assertNotIn('private-unfinished-policy', result.stdout + result.stderr + json.dumps(status))
+        self.assertFalse(self.calls())
+
+    def test_policy_recovery_invalid_directory_is_not_absence(self):
+        (self.runtime / '.policy-recovery').write_bytes(b'not a directory')
+        before = self.state_snapshot()
+        self.assert_failed_without_runtime_change(self.run_installer(), before)
+        self.assertFalse(self.calls())
+
+    def test_policy_recovery_during_candidate_test_blocks_both_reloads(self):
+        recovery = self.runtime / '.policy-recovery'
+        recovery.mkdir()
+        self.write(self.nginx, MOCK_NGINX.replace('    -t)', '''    -t)
+        if $candidate; then printf pending > "$root/www/server/free_waf/.policy-recovery/pending.json"; fi'''))
+        result = self.run_installer()
+        self.assertFalse(any('-s reload' in call for call in self.calls()), self.calls())
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((recovery / 'pending.json').read_bytes(), b'pending')
+        self.assertEqual((self.runtime / 'init.lua').read_text(), OLD_LUA)
+        self.assertEqual(self.status()['diagnostic_code'], 'policy_recovery')
+        self.assertNotEqual(self.status()['rollback'], 'restored')
+
+    def test_policy_recovery_during_reload_cannot_be_reported_as_complete(self):
+        recovery = self.runtime / '.policy-recovery'
+        recovery.mkdir()
+        (recovery / 'last.json').write_bytes(b'previous')
+        self.write(self.nginx, MOCK_NGINX.replace('    -s)', '''    -s)
+        printf pending > "$root/www/server/free_waf/.policy-recovery/pending.json"'''))
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.status().get('diagnostic_code'), 'policy_recovery')
+        self.assertEqual((recovery / 'pending.json').read_bytes(), b'pending')
+        self.assertEqual((recovery / 'last.json').read_bytes(), b'previous')
+        self.assertEqual(sum('-s reload' in call for call in self.calls()), 1)
+
+    def test_corrupt_manual_bans_stop_at_preflight_without_disclosing_input(self):
+        for data, code in ((b'{"secret-fixture":', 'invalid_json'),
+                           (manual_snapshot(reason='secret-fixture'), 'json_schema')):
+            with self.subTest(code=code):
+                (self.runtime / 'manual_site_bans.json').write_bytes(data)
+                before = self.state_snapshot()
+                result = self.run_installer()
+                self.assert_failed_without_runtime_change(result, before)
+                status = self.status()
+                self.assertEqual(status['stage'], 'preflight')
+                self.assertEqual(status['diagnostic_code'], code)
+                self.assertEqual(status['diagnostic_resource'], 'manual_site_bans.json')
+                self.assertNotIn('secret-fixture', result.stdout + result.stderr + json.dumps(status))
+                self.assertFalse(self.calls())
+
+    def test_manual_snapshot_changed_between_preflight_and_backup_blocks_upgrade(self):
+        target = self.runtime / 'manual_site_bans.json'
+        target.write_bytes(manual_snapshot())
+        replacement = manual_snapshot(site='another.invalid')
+        self.assertEqual(len(target.read_bytes()), len(replacement))
+        (self.root / 'replacement').write_bytes(replacement)
+        self.write(self.nginx, MOCK_NGINX.replace('    -T) cat', '''    -T)
+        cp "$root/replacement" "$root/www/server/free_waf/manual_site_bans.json"
+        cat'''))
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.status().get('diagnostic_code'), 'migration_conflict')
+        self.assertEqual(target.read_bytes(), replacement)
+        self.assertEqual((self.runtime / 'init.lua').read_text(), OLD_LUA)
+        self.assertFalse(any('-s reload' in call for call in self.calls()))
+
+    @unittest.skipUnless(os.name == 'posix', 'POSIX file mode is required')
+    def test_manual_snapshot_unusable_by_lua_blocks_upgrade_without_chmod(self):
+        target = self.runtime / 'manual_site_bans.json'
+        target.write_bytes(manual_snapshot())
+        target.chmod(0o666)
+        before = self.state_snapshot()
+        self.assert_failed_without_runtime_change(self.run_installer(), before)
+        self.assertEqual(self.status()['diagnostic_code'], 'storage_permissions')
+
+    def test_repeat_login_failure_record_survives_migration_byte_for_byte(self):
+        self.set_active(False)
+        body = repeat_snapshot().replace(b'"cc"', b'"login_failure"')
+        (self.runtime / 'repeat_bans.json').write_bytes(body)
+        result = self.run_installer()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.runtime / REPEAT_JSON).read_bytes(), body)
+        self.assertEqual((Path(self.status()['runtime_backup']) / 'repeat_bans.json').read_bytes(), body)
 
     def test_oversized_manual_site_ban_snapshot_stops_before_runtime_replace(self):
         body = b'x' * (1024 * 1024 + 1)
@@ -635,7 +831,7 @@ class OfflineInstallerTest(unittest.TestCase):
         result = self.run_installer()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.status()["status"], "success")
-        self.assertEqual(self.state_snapshot(), before)
+        self.assert_storage_prepared(before)
 
     def test_other_template_with_open_is_supported_and_preserved(self):
         path = self.runtime / "config.json"
@@ -646,7 +842,7 @@ class OfflineInstallerTest(unittest.TestCase):
         result = self.run_installer()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.status()["status"], "success")
-        self.assertEqual(self.state_snapshot(), before)
+        self.assert_storage_prepared(before)
 
     def test_other_template_still_requires_status_and_reqfile(self):
         path = self.runtime / "config.json"
@@ -677,7 +873,7 @@ class OfflineInstallerTest(unittest.TestCase):
                 self.assertFalse(self.calls())
 
     def test_wrong_package_identity_is_rejected(self):
-        self.write_json(self.plugin / "info.json", {"name": "gpt_firewall", "versions": "0.1.20"})
+        self.write_json(self.plugin / "info.json", {"name": "gpt_firewall", "versions": "0.1.21"})
         self.assert_failed_without_runtime_change(self.run_installer(), self.state_snapshot())
 
     def test_wrong_package_version_is_rejected(self):
@@ -712,7 +908,7 @@ class OfflineInstallerTest(unittest.TestCase):
         self.assertEqual(self.status()["status"], "success")
         self.assertEqual(self.status()["source_profile"], "known-community")
         self.assertEqual((self.runtime / "init.lua").read_text(encoding="utf-8"), NEW_LUA)
-        self.assertEqual(self.state_snapshot(), before)
+        self.assert_storage_prepared(before)
 
     def test_rule_schema_failure_preserves_the_invalid_rule_for_manual_repair(self):
         self.write_json(self.runtime / "rule/ip_black.json", {"invalid": "not an array"})
@@ -727,7 +923,7 @@ class OfflineInstallerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(self.status()["status"], "success")
         self.assertEqual((self.runtime / "init.lua").read_text(encoding="utf-8"), NEW_LUA)
-        self.assertEqual(self.state_snapshot(), before)
+        self.assert_storage_prepared(before)
 
     def test_invalid_scan_black_shapes_fail_before_runtime_changes(self):
         invalid = [
@@ -783,7 +979,7 @@ class OfflineInstallerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(self.include.exists())
         self.assertEqual((self.runtime / "init.lua").read_text(encoding="utf-8"), NEW_LUA)
-        self.assertEqual(self.state_snapshot(), before)
+        self.assert_storage_prepared(before)
         self.assertFalse(self.status()["waf_active"])
         self.assertFalse(any("-s reload" in call for call in self.calls()))
 
@@ -813,7 +1009,7 @@ class OfflineInstallerTest(unittest.TestCase):
         result = self.run_installer()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(self.status()["waf_active"])
-        self.assertEqual(self.state_snapshot(), before)
+        self.assert_storage_prepared(before)
         self.assertFalse(self.include.exists())
         self.assertEqual(len([c for c in self.calls() if "-s reload" in c]), 1)
 
@@ -848,7 +1044,7 @@ class OfflineInstallerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertFalse(self.status()["waf_active"])
         self.assertEqual((self.runtime / "init.lua").read_text(encoding="utf-8"), NEW_LUA)
-        self.assertEqual(self.state_snapshot(), before)
+        self.assert_storage_prepared(before)
         self.assertFalse(any("-s reload" in call for call in self.calls()))
 
     def test_commented_hooks_do_not_trigger_a_reload(self):
@@ -868,14 +1064,14 @@ class OfflineInstallerTest(unittest.TestCase):
         result = self.run_installer()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertTrue(self.status()["waf_active"])
-        self.assertEqual(self.state_snapshot(), before)
+        self.assert_storage_prepared(before)
 
     def test_empty_existing_drop_log_is_supported_and_not_rewritten(self):
         self.write(self.runtime / "drop_ip.log", "")
         before = self.state_snapshot()
         result = self.run_installer()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(self.state_snapshot(), before)
+        self.assert_storage_prepared(before)
 
     def test_identical_init_prepares_storage_without_rewrite_or_reload(self):
         self.write(self.runtime / "init.lua", NEW_LUA)
@@ -903,7 +1099,7 @@ class OfflineInstallerTest(unittest.TestCase):
         self.assertEqual(self.status()["rollback"], "restored")
         self.assertEqual((self.runtime / "init.lua").read_text(encoding="utf-8"), OLD_LUA)
         self.assertAlmostEqual((self.runtime / "init.lua").stat().st_mtime_ns / 1e9, old_mtime / 1e9, places=4)
-        self.assertEqual(self.state_snapshot(), before)
+        self.assert_storage_prepared(before)
         self.assertEqual(len([c for c in self.calls() if "-s reload" in c]), 1)
         self.assertIn("candidate=false", self.calls()[-1])
 
@@ -916,7 +1112,7 @@ class OfflineInstallerTest(unittest.TestCase):
         self.assertEqual(self.status()["rollback"], "restored")
         self.assertEqual(self.status()["status"], "failed")
         self.assertEqual((self.runtime / "init.lua").read_text(encoding="utf-8"), OLD_LUA)
-        self.assertEqual(self.state_snapshot(), before)
+        self.assert_storage_prepared(before)
         reloads = [c for c in self.calls() if "-s reload" in c]
         self.assertEqual(len(reloads), 2)
         self.assertIn("candidate=true", reloads[0])
@@ -1084,6 +1280,20 @@ class DomesticInstallerTest(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(self.state_snapshot(), before)
 
+    def test_policy_recovery_after_dump_stops_before_domestic_migration(self):
+        recovery = self.runtime / '.policy-recovery'
+        recovery.mkdir()
+        self.write(self.nginx, MOCK_NGINX.replace('    -T) cat', '''    -T)
+        printf pending > "$root/www/server/free_waf/.policy-recovery/pending.json"
+        cat'''))
+        result = self.run_installer()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual((recovery / 'pending.json').read_bytes(), b'pending')
+        self.assertEqual((self.runtime / 'config.json').read_bytes(), self.original_config)
+        self.assertFalse((self.runtime / 'rule/header.json').exists())
+        self.assertFalse(list(self.runtime.glob('.gpt-firewall-backup.*/compatibility-migration.json')))
+        self.assertFalse(any('-s reload' in call for call in OfflineInstallerTest.calls(self)))
+
     def test_domestic_failure_restores_config_and_created_rules(self):
         self.write(self.root / 'fail-candidate-test', '1')
         before = {str(p.relative_to(self.runtime)): p.read_bytes() for p in self.runtime.rglob('*') if p.is_file()}
@@ -1196,13 +1406,12 @@ class DomesticInstallerTest(unittest.TestCase):
         self.assertFalse(any('-s reload' in call for call in OfflineInstallerTest.calls(self)))
 
     @unittest.skipIf(os.name == 'nt', 'POSIX permissions require a POSIX filesystem')
-    def test_new_rule_files_are_readable_without_becoming_world_writable(self):
+    def test_new_rule_files_are_group_readable_not_world_accessible(self):
         result = self.run_installer()
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         for name in ('cookie', 'header', 'user_agent_white'):
             mode = stat.S_IMODE((self.runtime / 'rule' / (name + '.json')).stat().st_mode)
-            self.assertTrue(mode & stat.S_IROTH)
-            self.assertFalse(mode & stat.S_IWOTH)
+            self.assertEqual(mode, 0o640)
 
 
 if __name__ == "__main__":

@@ -17,10 +17,7 @@ import urllib.request
 import warnings
 import zipfile
 
-try:
-    import update_service as updater
-except ModuleNotFoundError:
-    updater = None
+import update_service as updater
 
 
 FILES = (
@@ -50,6 +47,7 @@ class UpdateServiceTest(unittest.TestCase):
             self.write(self.plugin / name, b'# old managed code\n')
         self.write(self.plugin / 'info.json', json.dumps({'name': 'free_waf', 'versions': '0.1'}).encode())
         self.write(self.runtime / 'init.lua', b'old runtime\n')
+        self.write(self.runtime / '.endpoint-policy.lock', b'')
         for name in ('rule.json', 'config.json', 'site.json', 'data/keep.json', 'data/nested/log.txt'):
             self.write(self.plugin / name, b'preserve private plugin state')
         for name in ('config.json', 'site.json', 'rule/scan_black.json', 'rule/ip_black.json', 'drop_ip.log'):
@@ -163,7 +161,7 @@ class UpdateServiceTest(unittest.TestCase):
     def test_version_and_bridge_contract_includes_published_prereleases(self):
         result = self.service.check()
         self.assertTrue(result['status'], result)
-        self.assertEqual(updater.PLUGIN_VERSION, '0.1.20')
+        self.assertEqual(updater.PLUGIN_VERSION, '0.1.21')
         self.assertEqual(result['current_version'], '0.1')
         self.assertEqual(result['latest_version'], '0.1.1')
         self.assertEqual(result['tag'], 'v0.1.1')
@@ -274,6 +272,141 @@ class UpdateServiceTest(unittest.TestCase):
             with self.subTest(tag=tag):
                 self.assertFalse(self.service.start(tag)['status'])
         self.assertFalse(self.spawn_calls)
+
+    def test_policy_recovery_blocks_start_but_not_read_only_status(self):
+        pending = self.runtime / '.policy-recovery/pending.json'
+        self.write(pending, b'PRIVATE-POLICY')
+        before = self.snapshot()
+        result = self.service.start('v0.1.1')
+        self.assertFalse(result['status'], result)
+        self.assertNotIn('PRIVATE-POLICY', json.dumps(result))
+        self.assertFalse(self.requests or self.spawn_calls)
+        self.assertIsNone(self.service.status()['job'])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_policy_recovery_is_rechecked_for_an_already_queued_job(self):
+        started = self.service.start('v0.1.1')
+        self.requests.clear()
+        (self.runtime / '.policy-recovery/pending.json').mkdir(parents=True)
+        before = self.snapshot()
+        result = self.service.run_job(started['job_id'])
+        self.assertFalse(result['status'], result)
+        self.assertEqual(result['job']['error_code'], 'policy_recovery')
+        self.assertEqual(result['job']['rollback']['state'], 'not_needed')
+        self.assertFalse(self.requests or self.install_calls)
+        self.assertTrue((self.runtime / '.policy-recovery/pending.json').is_dir())
+        self.assertEqual(self.snapshot(), before)
+
+    def test_policy_recovery_after_backup_prevents_plugin_publication(self):
+        backup = self.service._backup
+        def inject(directory):
+            result = backup(directory)
+            self.write(self.runtime / '.policy-recovery/pending.json', b'pending')
+            return result
+        target = self.plugin / 'info.json'
+        original = target.stat().st_ino
+        with mock.patch.object(self.service, '_backup', side_effect=inject):
+            job = self.run_job()
+        self.assertEqual(job['state'], 'failed', job)
+        self.assertEqual(job['rollback']['state'], 'not_needed')
+        self.assertEqual(target.stat().st_ino, original)
+        self.assertFalse(self.install_calls)
+
+    def test_policy_recovery_busy_writer_blocks_publication_before_nested_install(self):
+        started = self.service.start('v0.1.1')
+        before = (self.plugin / 'info.json').stat().st_ino
+        with (self.runtime / '.endpoint-policy.lock').open('r+b') as stream:
+            if os.name == 'posix':
+                import fcntl
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            else:
+                import msvcrt
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            result = self.service.run_job(started['job_id'])
+        self.assertFalse(result['status'], result)
+        self.assertEqual(result['job']['rollback']['state'], 'not_needed')
+        self.assertEqual((self.plugin / 'info.json').stat().st_ino, before)
+        self.assertFalse(self.install_calls)
+
+    def test_policy_recovery_during_publication_stops_before_calling_installer(self):
+        pending = self.runtime / '.policy-recovery/pending.json'
+        write = self.service._atomic_write
+        def inject(path, data, **kwargs):
+            write(path, data, **kwargs)
+            if path == self.plugin / 'info.json' and b'0.1.1' in data:
+                self.write(pending, b'pending')
+        before = (self.plugin / 'info.json').read_bytes()
+        with mock.patch.object(self.service, '_atomic_write', side_effect=inject):
+            job = self.run_job()
+        self.assertFalse(self.install_calls)
+        self.assertEqual(job['state'], 'failed')
+        self.assertEqual((self.plugin / 'info.json').read_bytes(), before)
+        self.assertEqual(pending.read_bytes(), b'pending')
+
+    def test_policy_recovery_parent_respects_installer_stop_even_if_path_now_absent(self):
+        def failed_check(plugin):
+            self.installer(plugin)
+            path = plugin / 'install-status.json'
+            report = json.loads(path.read_text())
+            report.update(status='failed', stage='nginx_test', diagnostic_code='policy_recovery',
+                          rollback='restore_policy_blocked', message='PRIVATE-POLICY')
+            self.write(path, json.dumps(report).encode())
+            return 1
+        self.service = self.make_service(installer=failed_check)
+        with mock.patch.object(self.service, '_restore_nginx') as reload:
+            job = self.run_job()
+        reload.assert_not_called()
+        self.assertIn('policy_recovery', job['rollback']['errors'])
+        self.assertEqual(job['rollback']['state'], 'failed')
+        self.assertEqual(job['installer']['diagnostic_code'], 'policy_recovery')
+        self.assertNotIn('PRIVATE-POLICY', json.dumps(job))
+
+    def test_policy_recovery_during_install_blocks_parent_reload_even_after_code_restore(self):
+        pending = self.runtime / '.policy-recovery/pending.json'
+        def failing(plugin):
+            self.installer(plugin)
+            self.write(pending, b'PRIVATE-POLICY')
+            self.write(self.runtime / 'site.json', b'operator edit')
+            return 1
+        self.service = self.make_service(installer=failing)
+        with mock.patch.object(self.service, '_restore_nginx') as reload:
+            job = self.run_job()
+        reload.assert_not_called()
+        self.assertEqual(job['rollback']['state'], 'failed')
+        self.assertEqual((self.runtime / 'init.lua').read_bytes(), b'old runtime\n')
+        self.assertEqual((self.runtime / 'site.json').read_bytes(), b'operator edit')
+        self.assertEqual(pending.read_bytes(), b'PRIVATE-POLICY')
+        self.assertNotIn('PRIVATE-POLICY', json.dumps(job))
+
+    def test_policy_recovery_transient_error_after_install_cannot_authorize_reload(self):
+        recovery = self.runtime / '.policy-recovery'
+        recovery.mkdir()
+        lstat = Path.lstat
+        errors = [PermissionError('PRIVATE-POLICY')]
+        def denied_once(path):
+            if self.install_calls and path == recovery / 'pending.json' and errors:
+                raise errors.pop()
+            return lstat(path)
+        with mock.patch.object(Path, 'lstat', new=denied_once), \
+                mock.patch.object(self.service, '_restore_nginx') as reload:
+            job = self.run_job()
+        self.assertEqual(job['error_code'], 'policy_recovery')
+        reload.assert_not_called()
+        self.assertEqual(job['rollback']['state'], 'failed')
+
+    def test_policy_recovery_during_restore_dump_blocks_final_signal(self):
+        self.write(self.root / 'www/server/nginx/sbin/nginx', b'fixture')
+        self.write(self.root / 'www/server/nginx/conf/nginx.conf', b'http {}')
+        calls = []
+        def command(args, **kwargs):
+            calls.append(args[1])
+            if args[1] == '-T':
+                self.write(self.runtime / '.policy-recovery/pending.json', b'pending')
+            return 0, b'init_by_lua_file /www/server/free_waf/init.lua;\n'
+        with mock.patch.object(self.service, '_command', side_effect=command):
+            with self.assertRaises(updater.UpdateError):
+                self.service._restore_nginx()
+        self.assertEqual(calls, ['-t', '-T'])
 
     def test_start_persists_before_spawn_and_does_not_install_inline(self):
         def spawn(argv, **kwargs):
@@ -602,6 +735,28 @@ class UpdateServiceTest(unittest.TestCase):
         old = target.stat().st_mtime_ns
         self.assertEqual(self.run_job()['state'], 'succeeded')
         self.assertGreater(target.stat().st_mtime_ns, old)
+
+    def test_installer_summary_keeps_only_known_migration_and_ban_diagnostics(self):
+        cases = (
+            ('preflight', 'source_profile', 'init.lua'),
+            ('preflight', 'invalid_json', 'manual_site_bans.json'),
+            ('backup', 'migration_conflict', 'manual_site_bans.json.lock'),
+            ('data_migration', 'migration_conflict', 'domains.json'),
+            ('storage_preparation', 'storage_permissions', 'repeat_bans.json'),
+        )
+        for stage, code, name in cases:
+            with self.subTest(stage=stage, code=code):
+                detail = self.service._installer_summary(dict(
+                    stage=stage, diagnostic_code=code, diagnostic_resource=name,
+                    message='SECRET', path='/SECRET', reason='SECRET'))
+                self.assertEqual(detail.get('stage'), stage)
+                self.assertEqual(detail.get('diagnostic_code'), code)
+                self.assertEqual(detail.get('resource'), name)
+                self.assertTrue(detail.get('reason'))
+                self.assertNotIn('SECRET', json.dumps(detail))
+        self.assertEqual(self.service._installer_summary(dict(
+            diagnostic_resource='/SECRET/manual_site_bans.json', stage='unknown',
+            diagnostic_code='unknown')), {})
 
     def test_installer_failure_preserves_fixed_diagnostics_before_rollback(self):
         def failing(plugin):

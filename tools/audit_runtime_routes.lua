@@ -66,6 +66,7 @@ local function fixture(rules, extra_scopes, options)
     end
     for key, value in pairs(options.config or {}) do config[key] = value end
     f.files[root .. 'config.json'] = json.encode(config)
+    f.files[root .. '.gpt-firewall-management.key'] = string.rep('a',64)
     local sites = {fixture = {
         post = true, disable_rule = {post = {1}},
         registration_guard = {
@@ -129,7 +130,8 @@ local function fixture(rules, extra_scopes, options)
     local function metadata(path)
         if not f.metadata[path] then
             local directory = directories[path]
-            local uid = ((directory and path ~= repeat_dir) or path == manual_snapshot) and 0 or 1000
+            local uid = ((directory and path ~= repeat_dir) or path == manual_snapshot
+                or path == root .. '.gpt-firewall-management.key') and 0 or 1000
             local mode = directory and 16384 + directory or 32768 + (path == manual_snapshot and 420 or 384)
             f.metadata[path] = {dev=1,ino=f.next_inode,nlink=1,mode=mode,uid=uid,gid=uid}
             f.next_inode = f.next_inode + 1
@@ -318,7 +320,22 @@ local function fixture(rules, extra_scopes, options)
     function f:request(path, query)
         self.output, self.exit_status, self.query = {}, nil, query or {}
         ngx.var.uri, ngx.var.request_uri = path, path
+        local host,method = ngx.var.server_name,ngx.req.get_method
+        ngx.var.server_name='gpt-firewall-health.invalid'
+        ngx.req.get_method=function() return path:match('^/get_') and 'GET' or 'POST' end
+        self.sequence=(self.sequence or 0)+1
+        local nonce=string.format('%032x',self.sequence)
+        -- In-memory transport stand-in. Real Nginx tests sign with the panel implementation.
+        ngx.hmac_sha1=function(key,body)
+            assert(key==string.rep('a',64) and body==now..':'..nonce..'\n'..ngx.req.get_method()..'\n'..path)
+            return string.rep('x',28)
+        end
+        ngx.encode_base64=function(value) return value end
+        f.headers['x-gpt-firewall-auth']=now..':'..nonce..':'..string.rep('x',28)
         local ok, message = pcall(env.run_btwaf)
+        ngx.var.server_name,ngx.req.get_method=host,method
+        env.server_name,env.method=host,method()
+        f.headers['x-gpt-firewall-auth']=nil
         assert(not ok and message == exit_marker, 'route did not terminate normally: ' .. tostring(message))
         assert(self.exit_status == 200 and ngx.status == 200)
         assert(ngx.header.content_type == 'application/json;')
@@ -602,7 +619,7 @@ function tests.repeated_get_values_block_on_either_array_position()
         f.query = {a = values}
         f:assert_blocked(f.env.run_btwaf)
         assert(f.ngx.status == 403 and f.output[1] == 'fixture-blocked')
-        assert(f.env.error_rule == 'needle >> a:needle', 'block must come from the repeated GET value')
+        assert(f.env.error_rule == '规则 #2', 'block must come from the repeated GET value')
     end
 end
 
@@ -611,20 +628,20 @@ function tests.repeated_get_values_keep_raw_args_exception_offsets()
     assert(f.env.run_btwaf() == nil and f.exit_status == nil, 'args exception must permit the repeated value')
     f = args_fixture({0})
     f:assert_blocked(f.env.run_btwaf)
-    assert(f.env.error_rule == 'needle >> a:needle', 'disabled global rows must not compact exception offsets')
+    assert(f.env.error_rule == '规则 #2', 'disabled global rows must not compact exception offsets')
 end
 
 function tests.repeated_get_values_do_not_use_post_exceptions()
     local f = args_fixture({}, {1})
     f:assert_blocked(f.env.run_btwaf)
-    assert(f.env.error_rule == 'needle >> a:needle', 'POST exceptions must not disable GET rules')
+    assert(f.env.error_rule == '规则 #2', 'POST exceptions must not disable GET rules')
 end
 
 function tests.repeated_get_values_ignore_non_strings_without_skipping_later_strings()
     local f = args_fixture()
     f.query = {flag = true, a = {true, false, 84, json.null, {}, {'needle'}, 'needle'}}
     f:assert_blocked(f.env.run_btwaf)
-    assert(f.env.error_rule == 'needle >> a:needle')
+    assert(f.env.error_rule == '规则 #2')
 end
 
 function tests.repeated_get_values_expand_only_one_array_level()
@@ -642,6 +659,7 @@ function tests.repeated_get_values_preserve_scalar_key_and_other_family_semantic
     local match = f.env.is_ngx_match
     assert(match({'needle'}, {a = 'needle'}, 'args'), 'scalar values must still match')
     assert(match({'needle'}, {needle = true}, 'args'), 'boolean parameter keys must still match')
+    assert(f.env.error_rule == '规则 #1', 'matched key must not enter the log')
     assert(not match({'needle'}, {needle = false}, 'args'), 'false-valued keys must retain existing behavior')
     assert(not match({'needle'}, {content = {'needle'}}, 'args'), 'excluded parameter keys must stay excluded')
     assert(match({'needle'}, {a = {'clean', 'needle'}}, 'post'), 'repeated POST values must be inspected')
@@ -898,7 +916,9 @@ function tests.clean_all_includes_both_ipv6_key_protocols()
     f.shared[state_key('scope:removed', '::ffff:192.0.2.10', 'verify')] = 9
     f.generic['2001:db8::2'] = 7
     assert(f:request('/clean_btwaf_drop_ip').status == true)
-    for key in pairs(f.shared) do assert(key == 'repeat:v1:revision', 'security state survived cleanup: '..key) end
+    local nonce='management:v1:'..string.format('%032x',1)
+    assert(f.shared[nonce], 'cleanup must not remove its own replay guard')
+    for key in pairs(f.shared) do assert(key == 'repeat:v1:revision' or key == nonce, 'security state survived cleanup: '..key) end
     assert(next(f.generic) == nil)
     local _, body = f:request('/get_btwaf_drop_ip')
     assert(body == '[]')

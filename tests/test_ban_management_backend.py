@@ -7,6 +7,35 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tests import test_risk_advice_backend as fixtures
+from tests import test_offline_installer as installer
+
+
+class ManagementKeyInstallTest(unittest.TestCase):
+    def setUp(self):
+        self.install = installer.OfflineInstallerTest()
+        self.addCleanup(self.install.doCleanups)
+        self.install.setUp()
+        self.key = self.install.runtime / '.gpt-firewall-management.key'
+
+    def test_key_is_private_and_reused_without_exposing_it_in_status(self):
+        first = self.install.run_installer()
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertTrue(self.key.is_file())
+        value = self.key.read_bytes()
+        self.assertRegex(value, rb'\A[0-9a-f]{64}\Z')
+        if os.name == 'posix':
+            self.assertEqual(self.key.stat().st_mode & 0o7777, 0o600)
+        self.assertNotIn(value.decode(), json.dumps(self.install.status()) + first.stdout + first.stderr)
+        self.assertEqual(self.install.run_installer().returncode, 0)
+        self.assertEqual(self.key.read_bytes(), value)
+
+    def test_bad_key_is_never_replaced(self):
+        self.key.write_bytes(b'not-a-key')
+        self.key.chmod(0o600)
+        result = self.install.run_installer()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.key.read_bytes(), b'not-a-key')
+        self.assertEqual((self.install.runtime / 'init.lua').read_text(), installer.OLD_LUA)
 
 
 class BanManagementBackendTest(unittest.TestCase):
@@ -424,7 +453,25 @@ class BanManagementBackendTest(unittest.TestCase):
         self.assertFalse(result['saved'])
         self.assertFalse((self.root / 'manual_site_bans.json').exists())
 
+    def test_missing_malformed_or_public_key_stops_before_connecting(self):
+        backend = fixtures.load_backend(self.public)
+        backend._free_waf_main__path = str(self.root) + os.sep
+        key = self.root / '.gpt-firewall-management.key'
+        with patch('socket.create_connection', side_effect=AssertionError('unsigned request')):
+            for data, mode in [(None, None), (b'bad', 0o600), (b'a' * 65, 0o600),
+                               (b'A' * 64, 0o600), (b'a' * 64, 0o644)]:
+                if data is not None:
+                    key.write_bytes(data)
+                    key.chmod(mode)
+                if mode == 0o644 and os.name != 'posix':
+                    continue
+                with self.assertRaises((ValueError, OSError)):
+                    backend._free_waf_main__ban_runtime_request('/get_active_bans_runtime')
+
     def test_runtime_transport_uses_fixed_loopback_and_post_for_narrow_removal(self):
+        import base64
+        import hashlib
+        import hmac
         body = json.dumps(dict(status=True)).encode('ascii')
         wire = b'HTTP/1.1 200 OK\r\nContent-Length: ' + str(len(body)).encode('ascii') + b'\r\n\r\n' + body
         connection = Mock()
@@ -432,12 +479,24 @@ class BanManagementBackendTest(unittest.TestCase):
         connection.__exit__ = Mock(return_value=False)
         connection.recv.side_effect = [wire, b'']
         backend = fixtures.load_backend(self.public)
+        backend._free_waf_main__path = str(self.root) + os.sep
+        key = self.root / '.gpt-firewall-management.key'
+        key.write_bytes(b'c' * 64)
+        key.chmod(0o600)
         with patch('socket.create_connection', return_value=connection) as create:
             result = backend._free_waf_main__ban_runtime_request('/remove_active_ban_runtime',
                 dict(id='a' * 32, revision='b' * 32))
         self.assertTrue(result['status'])
         self.assertEqual(create.call_args[0][0], ('127.0.0.1', 39091))
         self.assertTrue(connection.sendall.call_args[0][0].startswith(b'POST /remove_active_ban_runtime?'))
+        wire = connection.sendall.call_args[0][0]
+        self.assertNotIn(key.read_bytes(), wire)
+        target = wire.split(b' ')[1]
+        signed = wire.split(b'X-GPT-Firewall-Auth: ')[1].split(b'\r\n')[0]
+        stamp, nonce, mac = signed.split(b':')
+        self.assertEqual(len(nonce), 32)
+        self.assertEqual(mac, base64.b64encode(hmac.new(key.read_bytes(),
+            stamp + b':' + nonce + b'\nPOST\n' + target, hashlib.sha1).digest()))
 
     def test_runtime_transport_bounds_bytes_rejects_redirects_and_invalid_json(self):
         for wire in (b'HTTP/1.1 302 Found\r\nContent-Length: 2\r\n\r\n{}',
@@ -448,9 +507,14 @@ class BanManagementBackendTest(unittest.TestCase):
             connection.__exit__ = Mock(return_value=False)
             connection.recv.side_effect = [wire, b'']
             backend = fixtures.load_backend(self.public)
-            with patch('socket.create_connection', return_value=connection):
+            backend._free_waf_main__path = str(self.root) + os.sep
+            key = self.root / '.gpt-firewall-management.key'
+            key.write_bytes(b'c' * 64)
+            key.chmod(0o600)
+            with patch('socket.create_connection', return_value=connection) as create:
                 with self.assertRaises((ValueError, OSError)):
                     backend._free_waf_main__ban_runtime_request('/get_active_bans_runtime')
+                create.assert_called_once()
 
     def test_invalid_whitelist_never_claims_verified_active_enforcement(self):
         self.runtime_row()

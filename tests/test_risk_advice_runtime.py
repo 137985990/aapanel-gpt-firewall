@@ -504,7 +504,8 @@ class ManualSiteBanLuaTest(unittest.TestCase):
         self.assertLess(run.index('manual_site_ban_guard()'), run.index('repeat_ban_guard()'))
         route = re.search(r'(?m)^function min_route\(\).*?\nend', self.source, re.S).group(0)
         self.assertLess(route.index("remote_addr ~= '127.0.0.1'"), route.index("'/get_manual_site_bans'"))
-        self.assertLess(route.index("'/get_manual_site_bans'"), route.index("server_name == 'gpt-firewall-health.invalid'"))
+        self.assertLess(route.index("server_name ~= 'gpt-firewall-health.invalid'"), route.index("'/get_manual_site_bans'"))
+        self.assertLess(route.index('management_authorized('), route.index("'/get_manual_site_bans'"))
         self.assertIn('manual_site_ban_load(ngx.md5(', self.source.split('\nend')[-1])
 
     def test_route_is_loopback_only_and_works_on_health_host_with_open_switch_off(self):
@@ -516,6 +517,8 @@ class ManualSiteBanLuaTest(unittest.TestCase):
         self.lua.execute('''
             uri='/get_manual_site_bans'
             ngx.var.server_name='gpt-firewall-health.invalid'
+            ngx.req={get_method=function() return 'GET' end}
+            management_authorized=function() return true end
             min_route()
             assert(response_status==200)
             response_status=nil; response_body=nil
@@ -534,6 +537,12 @@ class _IsolatedManualBanNginx:
         self.root.chmod(0o755)
         self.runtime = self.root / 'runtime'
         self.runtime.mkdir(mode=0o755)
+        from tests.test_panel_performance import load_backend
+        self.panel = load_backend(None)
+        self.panel._free_waf_main__path = str(self.runtime) + os.sep
+        key = self.runtime / '.gpt-firewall-management.key'
+        key.write_bytes(os.urandom(32).hex().encode('ascii'))
+        key.chmod(0o600)
         (self.root / 'logs').mkdir()
         (self.runtime / 'rule').mkdir()
         (self.runtime / 'html').mkdir()
@@ -624,7 +633,11 @@ class _IsolatedManualBanNginx:
     def request(self, path='/fixture.txt', host='alias.example', address='127.0.0.1', source=None):
         connection = http.client.HTTPConnection(address, self.port, timeout=2, source_address=source)
         try:
-            connection.request('GET', path, headers={'Host': host})
+            headers = {'Host': host}
+            if path == '/get_manual_site_bans' and host == 'gpt-firewall-health.invalid':
+                wire = self.panel._free_waf_main__management_wire(path)
+                headers['X-GPT-Firewall-Auth'] = wire.split(b'X-GPT-Firewall-Auth: ')[1].split(b'\r\n')[0]
+            connection.request('GET', path, headers=headers)
             response = connection.getresponse()
             return response.status, response.read(1048577), dict(response.getheaders())
         finally:

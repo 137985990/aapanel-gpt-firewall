@@ -79,7 +79,7 @@ class BanManagementRuntimeTest(unittest.TestCase):
             assert(manual_site_ban_guard(true)==false)
         ''')
 
-    def test_corrupt_repeat_snapshot_keeps_last_good_cache_for_read_only_enforcement(self):
+    def test_corrupt_repeat_snapshot_retains_only_diagnostic_revision_and_limits_retries(self):
         found = re.search(r'(?m)^function repeat_ban_snapshot\(.*?\nend', self.source, re.S)
         self.assertIsNotNone(found)
         self.lua.execute(found.group(0))
@@ -87,11 +87,20 @@ class BanManagementRuntimeTest(unittest.TestCase):
             ngx.time=function() return now end
             repeat_ban_cache={checked_at=0,stale=false,
                 snapshot={revision='old',bans={}},by_site={}}
-            repeat_ban_read_body=function() return 'broken','invalid_snapshot' end
+            local reads=0
+            repeat_ban_read_body=function() reads=reads+1; return 'broken','invalid_snapshot' end
             repeat_ban_decode_snapshot=function() return nil,'invalid_snapshot' end
             local snapshot,err=repeat_ban_snapshot(true)
-            assert(snapshot and snapshot.revision=='old' and err=='invalid_snapshot')
-            assert(repeat_ban_cache.stale==true and repeat_ban_cache.snapshot.revision=='old')
+            assert(snapshot==nil and err=='invalid_snapshot')
+            assert(repeat_ban_cache.stale and repeat_ban_cache.last_good_revision=='old')
+            assert(not repeat_ban_cache.snapshot and not repeat_ban_cache.by_site)
+            for _=1,100 do assert(not repeat_ban_snapshot(false)) end
+            assert(reads==1)
+            repeat_ban_decode_snapshot=function() return {revision='new',bans={}} end
+            now=now+10
+            assert(repeat_ban_snapshot(false).revision=='new')
+            assert(not repeat_ban_cache.stale and not repeat_ban_cache.last_good_revision)
+            assert(reads==2)
         ''')
 
     def test_stale_repeat_snapshot_is_never_used_for_enforcement_or_listing(self):
@@ -163,12 +172,70 @@ class BanManagementRuntimeTest(unittest.TestCase):
             assert(remove_active_ban_runtime().status==false)
         ''')
 
-    def test_loopback_routes_precede_health_host_and_never_replace_legacy(self):
+    def test_management_routes_require_dedicated_host_and_authentication(self):
         self.load()
         route = re.search(r'(?m)^function min_route\(.*?\nend', self.source, re.S).group(0)
-        self.assertLess(route.index("remote_addr ~= '127.0.0.1'"), route.index('/get_active_bans_runtime'))
-        self.assertLess(route.index('/get_active_bans_runtime'), route.index("server_name == 'gpt-firewall-health.invalid'"))
-        self.assertIn("uri == '/get_btwaf_drop_ip'", route)
+        self.lua.execute(route)
+        self.lua.execute('''
+            ngx.var.remote_addr='127.0.0.1'
+            ngx.exit=function(code) return code end
+            ngx.header={}
+            management_authorized=function() return false end
+            local called=false
+            clean_btwaf_drop_ip=function() called=true end
+            return_message=function() return 200 end
+            uri='/clean_btwaf_drop_ip'
+            ngx.var.server_name='a.example'
+            assert(min_route()==false and not called, 'ordinary vhost must never execute cleanup')
+            ngx.var.server_name='gpt-firewall-health.invalid'
+            for _,path in ipairs({'/get_active_bans_runtime','/remove_active_ban_runtime',
+                '/get_manual_site_bans','/get_btwaf_drop_ip','/remove_btwaf_drop_ip',
+                '/clean_btwaf_drop_ip','/remove_repeat_ban','/remove_permanent_ban_ip',
+                '/get_permanent_ban_ips'}) do
+                uri=path
+                assert(min_route()==404 and not called, path)
+            end
+            management_authorized=function() return true end
+            uri='/clean_btwaf_drop_ip'
+            ngx.req.get_method=function() return 'GET' end
+            assert(min_route()==404 and not called)
+            ngx.req.get_method=function() return 'POST' end
+            assert(min_route()==200 and called)
+        ''')
+
+    def test_management_proof_binds_method_target_and_one_mutation(self):
+        match = re.search(r'(?m)^function management_authorized\(.*?\nend', self.source, re.S)
+        self.assertIsNotNone(match)
+        self.lua.execute(match.group(0))
+        self.lua.execute('''
+            management_key=string.rep('a',64)
+            uri='/remove_repeat_ban'
+            ngx.var.request_uri=uri..'?site=a.example'
+            local nonce=string.rep('b',32)
+            local signature=string.rep('x',28)
+            ngx.hmac_sha1=function(key,body)
+                assert(key==management_key)
+                if body=='1000:'..nonce..'\\nPOST\\n/remove_repeat_ban?site=a.example' then
+                    return signature
+                end
+                return string.rep('y',28)
+            end
+            ngx.encode_base64=function(value) return value end
+            request_header={}
+            assert(not management_authorized('POST'))
+            request_header['x-gpt-firewall-auth']='1000:'..nonce..':'..signature
+            assert(not management_authorized('GET'))
+            ngx.var.request_uri=uri..'?site=b.example'
+            assert(not management_authorized('POST'))
+            ngx.var.request_uri=uri..'?site=a.example'
+            assert(management_authorized('POST'))
+            assert(not management_authorized('POST'))
+            now=1100
+            assert(not management_authorized('POST'))
+            now=1000
+            management_key=nil
+            assert(not management_authorized('POST'))
+        ''')
 
     def test_legacy_different_site_retry_thresholds_are_not_falsely_disabled(self):
         self.load()

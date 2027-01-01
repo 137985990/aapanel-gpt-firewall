@@ -183,7 +183,7 @@ class LuaPolicyTest(unittest.TestCase):
         body = self._function_body("ban_404_accumulate")
         self.assertLess(
             body.index("login_failure_guard()"),
-            body.index("if tostring(status) ~= \"404\" and type(pending) ~= 'table' then return false end"),
+            body.index("if not scan_404 and type(pending) ~= 'table' then return false end"),
         )
 
     def test_scan_like_404_path_is_narrow(self):

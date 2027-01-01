@@ -27,6 +27,7 @@ class OperatorReadPathTest(unittest.TestCase):
         self.runtime = Mock(return_value=json.dumps(['192.0.2.7', '192.0.2.99']))
         self.backend = load_backend(SimpleNamespace(
             httpGet=self.runtime, returnMsg=lambda status, msg: dict(status=status, msg=msg)))
+        self.backend._free_waf_main__management_exchange = self.runtime
         self.backend._free_waf_main__path = str(self.root) + os.sep
         self.backend._free_waf_main__PATH = str(self.root) + os.sep
         self.backend._free_waf_main__free_waf_log_dir = str(self.logs)

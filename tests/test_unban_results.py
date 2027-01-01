@@ -21,10 +21,12 @@ class UnbanResultsTest(unittest.TestCase):
         self.store = BanStore(self.path)
         self.public = types.SimpleNamespace(
             returnMsg=lambda status, msg: dict(status=status, msg=msg),
-            httpGet=Mock(side_effect=[json.dumps({'status': True}), '[]']),
+            httpGet=Mock(side_effect=['[]', json.dumps({'status': True}), '[]']),
             serviceReload=Mock(return_value=False),
         )
         self.backend = load_backend(self.public)
+        self.backend._free_waf_main__update_request_is_post = Mock(return_value=True)
+        self.backend._free_waf_main__management_exchange = self.public.httpGet
         self.backend._free_waf_main__ban_store = lambda: self.store
         self.backend._free_waf_main__write_log = Mock()
         self.backend._free_waf_main__reload_panel_nginx = Mock()
@@ -33,8 +35,18 @@ class UnbanResultsTest(unittest.TestCase):
         return getattr(self.backend, name)(types.SimpleNamespace(ip=self.ip if ip is None else ip))
 
     def test_runtime_reject_does_not_report_success(self):
-        self.public.httpGet.side_effect = [json.dumps({'status': False}), '[]']
+        self.public.httpGet.side_effect = ['not-json']
         self.assertFalse(self.call()['status'])
+        self.assertEqual(self.store.load_rules(), [self.exact, self.range])
+        self.public.httpGet.assert_called_once()
+
+    def test_get_cannot_unban_or_clear_persistent_rules(self):
+        self.backend._free_waf_main__update_request_is_post.return_value = False
+        for method in ('remove_waf_drop_ip', 'remove_permanent_ban', 'clean_waf_drop_ip'):
+            self.assertFalse(self.call(method)['status'])
+        self.assertEqual(self.store.load_rules(), [self.exact, self.range])
+        self.public.httpGet.assert_not_called()
+        self.backend._free_waf_main__reload_panel_nginx.assert_not_called()
 
     def test_persistent_write_failure_does_not_report_success(self):
         with patch.object(self.store, 'save_rules', side_effect=OSError('disk full')):
@@ -45,7 +57,7 @@ class UnbanResultsTest(unittest.TestCase):
         self.assertFalse(self.call()['status'])
 
     def test_runtime_still_banned_does_not_report_success(self):
-        self.public.httpGet.side_effect = [json.dumps({'status': True}), json.dumps([self.ip])]
+        self.public.httpGet.side_effect = ['[]', json.dumps({'status': True}), json.dumps([self.ip])]
         self.assertFalse(self.call()['status'])
 
     def test_legacy_button_uses_same_verified_unban_flow(self):
@@ -62,7 +74,7 @@ class UnbanResultsTest(unittest.TestCase):
         self.assertEqual(self.store.load_rules(), [self.range])
         self.backend._free_waf_main__reload_panel_nginx.assert_called_once_with()
         self.public.serviceReload.assert_not_called()
-        self.assertEqual(self.public.httpGet.call_count, 2)
+        self.assertEqual(self.public.httpGet.call_count, 3)
 
     def test_invalid_ip_does_not_access_storage_or_runtime(self):
         for ip in ('192.0.2.10&scope=all', '192.0.2.999', '192.0.2.10.4', ''):
@@ -72,12 +84,13 @@ class UnbanResultsTest(unittest.TestCase):
         self.public.httpGet.assert_not_called()
 
     def test_repeat_unban_is_idempotent(self):
-        self.public.httpGet.side_effect = [json.dumps({'status': True}), '[]'] * 2
+        self.public.httpGet.side_effect = ['[]', json.dumps({'status': True}), '[]'] * 2
         self.assertTrue(self.call()['status'])
         self.assertTrue(self.call()['status'])
         self.assertEqual(self.backend._free_waf_main__reload_panel_nginx.call_count, 2)
 
     def test_retry_after_partial_reload_failure_attempts_reload_again(self):
+        self.public.httpGet.side_effect = ['[]', '[]', json.dumps({'status': True}), '[]']
         self.backend._free_waf_main__reload_panel_nginx.side_effect = [RuntimeError('failed'), None]
         self.assertFalse(self.call()['status'])
         self.assertEqual(self.store.load_rules(), [self.range])
@@ -85,14 +98,17 @@ class UnbanResultsTest(unittest.TestCase):
         self.assertEqual(self.backend._free_waf_main__reload_panel_nginx.call_count, 2)
 
     def test_clean_runtime_rejection_does_not_report_success(self):
-        self.public.httpGet.side_effect = [json.dumps({'status': False}), '[]']
+        self.public.httpGet.side_effect = ['not-json']
         self.assertFalse(self.backend.clean_waf_drop_ip(None)['status'])
+        self.assertEqual(self.store.load_rules(), [self.exact, self.range])
 
     def test_clean_reload_failure_does_not_report_success(self):
+        self.public.httpGet.side_effect = ['[]']
         self.backend._free_waf_main__reload_panel_nginx.side_effect = RuntimeError('reload failed')
         self.assertFalse(self.backend.clean_waf_drop_ip(None)['status'])
 
     def test_clean_retry_after_partial_save_reloads_even_when_no_exact_rule_remains(self):
+        self.public.httpGet.side_effect = ['[]', '[]', json.dumps({'status': True}), '[]']
         self.backend._free_waf_main__reload_panel_nginx.side_effect = [RuntimeError('failed'), None]
         self.assertFalse(self.backend.clean_waf_drop_ip(None)['status'])
         self.assertEqual(self.store.load_rules(), [self.range])
@@ -113,12 +129,12 @@ class UnbanResultsTest(unittest.TestCase):
         with patch('subprocess.run', return_value=types.SimpleNamespace(returncode=1)) as run:
             self.assertFalse(self.call()['status'])
         self.assertEqual(run.call_count, 1)
-        self.public.httpGet.assert_not_called()
+        self.public.httpGet.assert_called_once_with('/get_btwaf_drop_ip')
 
     def test_ipv6_unban_does_not_touch_ipv4_persistent_rules(self):
         self.assertTrue(self.call(ip='2001:db8::1')['status'])
         self.assertEqual(self.store.load_rules(), [self.exact, self.range])
-        args, _ = self.public.httpGet.call_args_list[0]
+        args, _ = self.public.httpGet.call_args_list[1]
         self.assertTrue(args[0].endswith('ip=2001%3Adb8%3A%3A1'))
         self.backend._free_waf_main__reload_panel_nginx.assert_not_called()
 

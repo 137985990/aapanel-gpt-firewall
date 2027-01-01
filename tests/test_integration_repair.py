@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import update_service
-from test_panel_performance import load_backend
+from tests.test_panel_performance import load_backend
 
 
 class IntegrationRepairTest(unittest.TestCase):
@@ -97,6 +97,7 @@ class IntegrationRepairTest(unittest.TestCase):
         self.assertEqual(self.hashes(), before)
 
     def test_explicit_repair_preserves_rules_and_switches_and_proves_only_local_probe(self):
+        (self.runtime / '.endpoint-policy.lock').touch()
         before = self.hashes()
         result = self.apply()
         self.assertIs(result['status'], True, result)
@@ -109,6 +110,109 @@ class IntegrationRepairTest(unittest.TestCase):
         self.assertEqual(self.main.read_text(), self.body)
         self.assertEqual([cmd[1] for cmd in self.commands], ['-t', '-s'])
         self.assertTrue((Path(result['backup']) / 'manifest.json').is_file())
+
+    def test_policy_recovery_blocks_preview_and_a_previous_confirmation(self):
+        original = self.legacy_include()
+        revision = self.plan()['revision']
+        pending = self.runtime / '.policy-recovery/pending.json'
+        pending.parent.mkdir()
+        pending.write_bytes(b'PRIVATE-POLICY')
+        before = self.hashes()
+        preview = self.service.preview()
+        self.assertFalse(self.service.store.exists())
+        self.assertEqual(self.hashes(), before)
+        result = self.apply(revision)
+        for response in (preview, result):
+            self.assertFalse(response['status'], response)
+            self.assertFalse(response['can_repair'])
+            self.assertNotIn('PRIVATE-POLICY', json.dumps(response))
+        self.assertEqual(self.target.read_bytes(), original)
+        self.assertEqual(pending.read_bytes(), b'PRIVATE-POLICY')
+        self.assertFalse(self.service.record.exists())
+        self.service._verify_dependencies.assert_not_called()
+        self.assertFalse(self.commands)
+
+    def test_policy_recovery_inaccessible_marker_is_not_absence(self):
+        recovery = self.runtime / '.policy-recovery'
+        recovery.mkdir()
+        (recovery / 'last.json').write_bytes(b'completed')
+        revision = self.plan()['revision']
+        lstat = Path.lstat
+        def denied(path):
+            if path == recovery / 'pending.json':
+                raise PermissionError('PRIVATE-POLICY')
+            return lstat(path)
+        with patch.object(Path, 'lstat', new=denied):
+            result = self.apply(revision)
+        self.assertFalse(result['status'], result)
+        self.assertNotIn('PRIVATE-POLICY', json.dumps(result))
+        self.assertFalse(self.commands)
+        self.assertFalse(self.target.exists())
+
+    def test_policy_recovery_lock_serializes_repair_with_panel_writes(self):
+        revision = self.plan()['revision']
+        self.backend._free_waf_main__path = str(self.runtime) + os.sep
+        transaction = self.backend._free_waf_main__endpoint_transaction
+        with transaction():
+            result = self.apply(revision)
+        self.assertFalse(result['status'], result)
+        self.assertFalse(self.commands)
+        lock = self.runtime / '.endpoint-policy.lock'
+        identity = lock.stat().st_ino
+        def command(args, **kwargs):
+            with self.assertRaises(OSError), transaction():
+                pass
+            self.commands.append(args[1])
+            return 0, b''
+        self.service._command = command
+        self.service._probe.side_effect = RuntimeError('probe failure')
+        self.assertEqual(self.apply(revision)['rollback'], 'restored')
+        self.assertEqual(self.commands, ['-t', '-s', '-t', '-s'])
+        self.assertEqual(lock.stat().st_ino, identity)
+
+    def test_policy_recovery_after_config_test_prevents_activation(self):
+        original = self.legacy_include()
+        pending = self.runtime / '.policy-recovery/pending.json'
+        pending.parent.mkdir()
+        def command(args, **kwargs):
+            self.commands.append(args[1])
+            pending.write_bytes(b'pending')
+            return 0, b''
+        self.service._command = command
+        result = self.apply()
+        self.assertFalse(result['status'], result)
+        self.assertEqual(self.commands, ['-t'])
+        self.assertEqual(self.target.read_bytes(), original)
+        self.assertEqual(pending.read_bytes(), b'pending')
+        self.service._probe.assert_not_called()
+
+    def test_policy_recovery_during_probe_prevents_rollback_reload(self):
+        pending = self.runtime / '.policy-recovery/pending.json'
+        def probe():
+            pending.parent.mkdir()
+            pending.write_bytes(b'pending')
+            raise RuntimeError('probe failure')
+        self.service._probe.side_effect = probe
+        result = self.apply()
+        self.assertEqual(result['rollback'], 'recovery_required')
+        self.assertEqual([args[1] for args in self.commands], ['-t', '-s'])
+        self.assertEqual(pending.read_bytes(), b'pending')
+        self.assertEqual(json.loads(self.service.record.read_text())['state'], 'recovery_required')
+
+    def test_policy_recovery_transient_error_after_probe_blocks_second_signal(self):
+        recovery = self.runtime / '.policy-recovery'
+        recovery.mkdir()
+        lstat = Path.lstat
+        errors = [PermissionError('PRIVATE-POLICY')]
+        def denied_once(path):
+            if self.service._probe.called and path == recovery / 'pending.json' and errors:
+                raise errors.pop()
+            return lstat(path)
+        with patch.object(Path, 'lstat', new=denied_once):
+            result = self.apply()
+        self.assertEqual(result['diagnostic_code'], 'policy_recovery')
+        self.assertEqual([args[1] for args in self.commands], ['-t', '-s'])
+        self.assertEqual(result['rollback'], 'recovery_required')
 
     def test_confirmation_or_revision_missing_never_writes(self):
         for revision, confirm in (('', ''), ('a' * 64, ''), ('../file', 'REPAIR_NGINX_INTEGRATION')):
@@ -342,6 +446,7 @@ class IntegrationRepairTest(unittest.TestCase):
 
     def test_legacy_repair_backs_up_original_and_preserves_all_rules(self):
         original = self.legacy_include()
+        (self.runtime / '.endpoint-policy.lock').touch()
         before = self.hashes()
         result = self.apply()
         self.assertTrue(result['status'], result)

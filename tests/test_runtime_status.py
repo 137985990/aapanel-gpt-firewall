@@ -6,7 +6,7 @@ import types
 import unittest
 from unittest.mock import Mock, patch
 
-from test_panel_performance import load_backend
+from tests.test_panel_performance import load_backend
 
 
 HOOKS = '''http {

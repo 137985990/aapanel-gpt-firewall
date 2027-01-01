@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import website_statistics as tasks
-from test_panel_performance import load_backend
+from tests.test_panel_performance import load_backend
 
 
 def proc_stat(pid=12, name='worker (safe)', ticks=20, identity=400, rss=3):
