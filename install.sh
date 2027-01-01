@@ -1167,7 +1167,7 @@ try:
         target = plugin / 'install-status.json'
         if target.is_symlink():
             raise ValueError('安装状态文件路径不安全')
-        data = dict(product='aapanel GPT Firewall', version='0.1.21', plugin_name='free_waf',
+        data = dict(product='aapanel GPT Firewall', version='0.1.22', plugin_name='free_waf',
                     status=outcome, operation=operation, stage=stage, message=message,
                     task_id=identity['task_id'],
                     runtime_write=json.loads(os.environ.get('GPT_FIREWALL_RUNTIME_WRITE') or 'null'),
@@ -1221,8 +1221,8 @@ try:
                          'website_statistics.py', 'update_service.py', 'index.html', 'info.json', 'rule.json'):
                 file(plugin / name)
             info = load(plugin / 'info.json', dict)
-            if info.get('name') != 'free_waf' or info.get('versions') != '0.1.21':
-                raise CheckError('package_identity', '需要内部标识为 free_waf、版本为 0.1.21 的兼容升级包', 'info.json')
+            if info.get('name') != 'free_waf' or info.get('versions') != '0.1.22':
+                raise CheckError('package_identity', '需要内部标识为 free_waf、版本为 0.1.22 的兼容升级包', 'info.json')
             load(plugin / 'rule.json', list)
             for name in ('init.lua', 'waf.lua', 'drop_ip.log'):
                 path = runtime / name

@@ -154,7 +154,37 @@ test('report card preserves unknown coverage instead of counting disabled record
 test('current enforcement precedes suggestions, history and legacy audit', () => {
   assert.ok(html.indexOf('id="ban-current-card"') < html.indexOf('id="risk-advice-card"'));
   assert.ok(html.indexOf('id="ban-current-card"') < html.indexOf('id="ban-history-card"'));
-  for (const label of ['已确认生效的 IP', '封禁条目', '状态未核验', '重复记录合并', '快捷封禁']) assert.ok(html.includes(label), label);
+  for (const label of ['已确认生效的 IP', '封禁条目', '状态未核验', '重复记录合并', '快捷封禁', '全体站点搜索']) assert.ok(html.includes(label), label);
+});
+test('global search sends one safe query to current bans and grouped history across all sites', () => {
+  const h = ready();
+  h.$('#ban-global-search-query').val('203.0.113.40');
+  h.fire('#ban-global-search');
+  const currentReq = h.of('get_active_bans').at(-1);
+  const historyReq = h.of('get_ban_history').at(-1);
+  assert.equal(currentReq.options.data.search, '203.0.113.40');
+  assert.equal(currentReq.options.data.state, 'all');
+  assert.equal(Object.hasOwn(currentReq.options.data, 'site'), false);
+  assert.equal(historyReq.options.data.search, '203.0.113.40');
+  assert.equal(Object.hasOwn(historyReq.options.data, 'site'), false);
+  currentReq.resolve(current({rows: [row({ip: '203.0.113.40'})]}));
+  historyReq.resolve(history({rows: [history().rows[0]], total: 1}));
+  assert.match(h.$('#ban-global-search-status').text(), /全体搜索/);
+  assert.match(h.$('#ban-current-rows').html(), /203\.0\.113\.40/);
+});
+test('clearing global search restores the explicit all-site active view without writing', () => {
+  const h = ready();
+  h.$('#ban-global-search-query').val('fixture.example');
+  h.fire('#ban-global-search');
+  h.of('get_active_bans').at(-1).resolve(current());
+  h.of('get_ban_history').at(-1).resolve(history());
+  h.fire('#ban-global-search-clear');
+  const currentReq = h.of('get_active_bans').at(-1);
+  const historyReq = h.of('get_ban_history').at(-1);
+  assert.equal(Object.hasOwn(currentReq.options.data, 'search'), false);
+  assert.equal(currentReq.options.data.state, 'active');
+  assert.equal(Object.hasOwn(historyReq.options.data, 'search'), false);
+  assert.equal(h.of('add_quick_ban').length, 0);
 });
 test('entering ban management reads current state but not raw logs or write APIs', () => {
   const h = open(); assert.equal(h.of('get_active_bans').length, 1);

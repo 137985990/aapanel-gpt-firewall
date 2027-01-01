@@ -124,13 +124,13 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
         module = sys.modules.get(key)
         if (module is None or getattr(module, '__file__', None) != path
                 or getattr(module, '_source_signature', None) != signature
-                or getattr(module, 'PLUGIN_VERSION', '') != '0.1.21'):
+                or getattr(module, 'PLUGIN_VERSION', '') != '0.1.22'):
             spec = importlib.util.spec_from_file_location(key, path)
             module = importlib.util.module_from_spec(spec)
             # Read source explicitly: same-second upgrades must not reuse stale bytecode.
             source = spec.loader.get_source(key)
             exec(compile(source, path, 'exec', dont_inherit=True), module.__dict__)
-            if getattr(module, 'PLUGIN_VERSION', '') != '0.1.21':
+            if getattr(module, 'PLUGIN_VERSION', '') != '0.1.22':
                 raise ValueError('服务版本不匹配，请重新打开插件')
             module._source_signature = signature
             sys.modules[key] = module
@@ -2005,6 +2005,21 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
             site = None
         return ip, site
 
+    def __ban_search(self, get):
+        value = getattr(get, 'search', None)
+        if value is None or value == '':
+            return ''
+        if (type(value) is not str or len(value) > 80
+                or any(ord(char) < 32 for char in value)):
+            raise ValueError('invalid ban search')
+        return value.strip().casefold()
+
+    def __ban_search_match(self, row, search):
+        if not search:
+            return True
+        fields = ('ip', 'site', 'source', 'reason', 'reason_text', 'scope')
+        return search in ' '.join(str(row.get(key, '')) for key in fields).casefold()
+
     def get_quick_ban_context(self, get):
         """Read the write precondition, not a snapshot of current enforcement."""
         try:
@@ -2025,9 +2040,11 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
             if state not in ('all', 'active', 'unknown', 'disabled'):
                 raise ValueError('invalid state filter')
             ip, site = self.__ban_filters(get)
+            search = self.__ban_search(get)
             with self.__endpoint_transaction(create=False):
                 rows, coverage, configuration, now = self.__ban_collect()
-            rows = [row for row in rows if (ip is None or row['ip'] == ip) and (site is None or row['site'] == site)]
+            rows = [row for row in rows if (ip is None or row['ip'] == ip) and
+                    (site is None or row['site'] == site) and self.__ban_search_match(row, search)]
             summary = dict(active_ips=len({row['ip'] for row in rows if row['enforcement'] == 'active'}),
                            active_entries=sum(row['enforcement'] == 'active' for row in rows),
                            inactive_entries=sum(row['enforcement'] == 'disabled' for row in rows),
@@ -2039,7 +2056,8 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                       for row in rows[offset:offset+limit]]
             return dict(status=True, schema_version=1, rows=output, summary=summary, checked_at=now,
                         coverage=coverage, total=len(rows), p=page, limit=limit,
-                        config_revision=configuration['revision'] if configuration else None)
+                        config_revision=configuration['revision'] if configuration else None,
+                        search=search)
         except Exception:
             return public.returnMsg(False, '封禁状态读取未完成；请检查筛选参数及配置，未修改任何封禁。')
 
@@ -2052,6 +2070,7 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
             if view not in ('grouped', 'raw'):
                 raise ValueError('invalid history view')
             ip, site = self.__ban_filters(get, history=True)
+            search = self.__ban_search(get)
             reason = getattr(get, 'reason', None)
             if reason is not None and (type(reason) is not str or len(reason) > 128
                                        or any(ord(c) < 32 for c in reason)):
@@ -2090,6 +2109,9 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
                         if ((ip is not None and ip != address) or (site is not None and site != event_site)
                                 or (reason is not None and reason != event_reason)):
                             continue
+                        if search and search not in ' '.join((address, event_site, event_reason,
+                                                              self.__ban_reason(event_reason))).casefold():
+                            continue
                         identity = (address, event_site, event_reason)
                         group_id = self.__ban_digest(identity)
                         if view == 'raw':
@@ -2117,7 +2139,7 @@ sys.stdout.write(json.dumps(dict(matches=matches, partial=partial, limited=limit
             start = (page-1)*limit
             return dict(status=True, schema_version=1, rows=rows[start:start+limit], coverage=coverage,
                         total_exact=not coverage['partial'], total=len(rows), p=page, limit=limit,
-                        days=days, view=view, checked_at=now)
+                        days=days, view=view, checked_at=now, search=search)
         except Exception:
             return public.returnMsg(False, '封禁历史读取未完成；请检查参数和日志，未修改原始记录。')
 

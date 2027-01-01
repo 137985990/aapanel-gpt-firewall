@@ -2850,7 +2850,7 @@ function min_route()
 	local verb = ngx.req.get_method()
 	local nonce = string.match(uri or '', '^/_gpt_firewall_health/([0-9a-f]+)$')
 	if verb == 'GET' and nonce and #nonce == 32 then
-		return return_message(200, {product='aapanel GPT Firewall', version='0.1.21',
+		return return_message(200, {product='aapanel GPT Firewall', version='0.1.22',
 			nonce=nonce, worker_pid=ngx.worker.pid()})
 	end
 	ngx.header['Cache-Control']='no-store'

@@ -218,9 +218,27 @@ class BanManagementBackendTest(unittest.TestCase):
                                ('get_active_bans', dict(limit=True)),
                                ('get_ban_history', dict(days='31')),
                                ('get_ban_history', dict(view='html')),
-                               ('get_ban_history', dict(p='0'))]:
+                               ('get_ban_history', dict(p='0')),
+                               ('get_active_bans', dict(search='x' * 81)),
+                               ('get_ban_history', dict(search='bad\nterm'))]:
             with self.subTest(method=method, params=params):
                 self.assertFalse(self.call(method, **params)['status'])
+
+    def test_read_only_search_matches_safe_identity_fields_across_all_sites(self):
+        self.runtime_row(source='cc', site='fixture.example')
+        self.runtime_row(source='registration_abuse', site='other.example', runtime_id='c' * 32)
+        result = self.call('get_active_bans', state='all', search='OTHER.EXAMPLE')
+        self.assertTrue(result['status'], result)
+        self.assertEqual([row['site'] for row in result['rows']], ['other.example'])
+        self.assertEqual(result['search'], 'other.example')
+        self.history([[self.now, '192.0.2.17', 'fixture.example', '/', 60, 'cc'],
+                      [self.now, '192.0.2.18', 'other.example', '/', 60, 'manual_temp']])
+        result = self.call('get_ban_history', search='MANUAL_TEMP')
+        self.assertTrue(result['status'], result)
+        self.assertEqual(result['total'], 1)
+        self.assertEqual(result['rows'][0]['site'], 'other.example')
+        self.assertEqual(result['rows'][0]['reason'], 'manual_temp')
+        self.assertNotIn('/', json.dumps(result))
 
     def test_quick_ban_site_is_finite_manual_and_preserves_other_sources(self):
         result = self.call('add_quick_ban', ip='::ffff:192.0.2.17', scope='site',

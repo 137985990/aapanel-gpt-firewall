@@ -391,6 +391,14 @@
 	.ban-state{display:inline-block;padding:3px 8px;border-radius:5px;background:#edf6f0;color:#267448;font-size:12px;white-space:nowrap}
 	.ban-state[data-state="unknown"]{background:#fff6df;color:#926916}
 	.ban-state[data-state="disabled"]{background:#f0f2f4;color:#667085}
+	.ban-global-search{display:flex;align-items:center;justify-content:space-between;gap:14px;flex-wrap:wrap;margin:0 0 16px;padding:14px 16px;border:1px solid #cfe4d6;border-left:4px solid #289463;border-radius:8px;background:linear-gradient(110deg,#f3faf6,#fff)}
+	.ban-global-search-heading{min-width:220px;flex:1}
+	.ban-global-search-heading strong{display:block;color:#214d36;font-size:14px}
+	.ban-global-search-heading small{display:block;margin-top:4px;color:#66796d;line-height:1.6}
+	.ban-global-search .waf-toolbar{margin:0;flex:2;justify-content:flex-end}
+	#ban-global-search-query{height:34px;min-width:220px;max-width:360px;width:100%;padding:5px 9px;border:1px solid #b7cbbb;border-radius:4px;background:#fff;color:#263b32}
+	#ban-global-search-status{display:block;width:100%;margin-top:2px;color:#66796d;font-size:12px}
+	.ban-global-search .btn-success{box-shadow:0 2px 6px rgba(40,148,99,.18)}
 	.ban-section{margin:16px 0;border:1px solid #c8ddcf;border-radius:8px;background:#fff;overflow:hidden}
 	.ban-section>summary{display:flex;align-items:center;justify-content:space-between;gap:16px;min-height:64px;box-sizing:border-box;padding:14px 18px;cursor:pointer;list-style:none;font-weight:600;color:#214d36;background:linear-gradient(110deg,#edf7f0,#fafdfb)}
 	.ban-section>summary::-webkit-details-marker{display:none}
@@ -481,7 +489,7 @@
 	.website_profile_table td{overflow-wrap:anywhere}
 	@media (max-width:720px){.website_profile_controls label{flex:1 1 140px}.website_profile_controls select{width:100%;min-width:0}.waf-dashboard-head{flex-wrap:wrap;gap:10px}.waf-dashboard-head>div{max-width:100%}}
 </style>
-<div class="waf_conter" data-version="0.1.21">
+<div class="waf_conter" data-version="0.1.22">
 	<header class="waf-shell-header">
 		<div class="waf-brand"><div class="waf-brand-mark" aria-hidden="true"><svg viewBox="0 0 32 36" fill="none"><path d="M16 2 29 7v10c0 8-6 13-13 17C9 30 3 25 3 17V7L16 2Z" stroke="currentColor" stroke-width="2"/><path d="m10 17 4 4 8-9" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/></svg></div><div><strong>aapanel GPT Firewall</strong><small>网站安全控制台 · 社区维护版</small></div></div>
 		<div class="waf-shell-state"><span id="waf_config_status">读取配置中</span><span class="waf-runtime-pill" id="waf_shell_status" data-state="unverified" role="status">接入待核验</span><button type="button" class="btn btn-default btn-sm" id="runtime_status_refresh">核验接入</button></div>
@@ -1085,6 +1093,11 @@
 			<div class="waf-page-title">
 				<h3>风险 IP 与当前封禁</h3>
 				<p>先查看当前封禁；历史事件单独合并展示。拒绝一次请求不等于封禁整个 IP，历史次数也不等于当前封禁次数。</p>
+			</div>
+			<div class="ban-global-search" role="search" aria-label="全体站点搜索">
+				<div class="ban-global-search-heading"><strong>全体站点搜索</strong><small>输入 IP、站点名或来源，同时查询当前封禁和合并历史。结果仍分开显示，不会把历史记录误算成正在封禁。</small></div>
+				<div class="waf-toolbar"><label for="ban-global-search-query">搜索内容</label><input id="ban-global-search-query" maxlength="80" placeholder="IP、站点名或规则来源" autocomplete="off" /><button type="button" class="btn btn-success btn-sm" id="ban-global-search">全体搜索</button><button type="button" class="btn btn-default btn-sm" id="ban-global-search-clear">清除</button></div>
+				<span id="ban-global-search-status" role="status" aria-live="polite">尚未搜索；留空表示未启用全体搜索。</span>
 			</div>
 			<section class="waf-card" id="ban-current-card" aria-labelledby="ban-current-title">
 				<div class="risk-advice-heading"><div><h4 id="ban-current-title">当前封禁</h4><p>统一查看各来源的精确 IP 封禁，按站点保留作用范围；IP 段规则仍在黑名单中管理。</p></div><button type="button" class="btn btn-success btn-sm ban-quick-open" data-ip="" data-site="">快捷封禁</button></div>
@@ -3653,11 +3666,31 @@
 			this._ban_confirmation = null; this._ban_busy = false; this._ban_current_ready = false;
 			this._ban_views = {current:{p:1,total:0,rows:[]},history:{p:1,total:0,rows:[]},detail:{p:1,total:0,rows:[]}};
 			$('#ban-current-state').val('active'); $('#ban-history-days').val('7');
+			$('#ban-global-search-query').val('');
 		},
 		bind_ban_management:function(){
 			var _this = this;
 			this.bind_panel_event('click','#ban-current-refresh',function(){_this.load_ban_current();});
 			this.bind_panel_event('click','#ban-current-search',function(){_this.load_ban_current(1);});
+			this.bind_panel_event('click','#ban-global-search',function(){
+				var search = String($('#ban-global-search-query').val() || '').trim();
+				if(!search){$('#ban-global-search-status').text('请输入 IP、站点名或来源后再搜索。');return;}
+				$('#ban-current-ip,#ban-current-site,#ban-history-ip,#ban-history-site').val('');
+				$('#ban-current-state').val('all');
+				$('#ban-global-search-status').text('正在查询全部站点的当前封禁和合并历史；不会修改规则。');
+				_this.load_ban_current(1); _this.load_ban_history(1);
+			});
+			this.bind_panel_event('click','#ban-global-search-clear',function(){
+				$('#ban-global-search-query').val('');
+				$('#ban-current-ip').val(''); $('#ban-current-site').val('');
+				$('#ban-history-ip').val(''); $('#ban-history-site').val('');
+				$('#ban-current-state').val('active');
+				$('#ban-global-search-status').text('已清除全体搜索；当前封禁恢复为全部站点的已确认生效范围。');
+				_this.load_ban_current(1); _this.load_ban_history(1);
+			});
+			this.bind_panel_event('keydown','#ban-global-search-query',function(event){
+				if(event.key === 'Enter'){event.preventDefault();$('#ban-global-search').trigger('click');}
+			});
 			this.bind_panel_event('click','#ban-current-all-sites',function(){
 				var ip = _this._ban_views.current.appliedIp;
 				if(!ip) return;
@@ -3739,11 +3772,13 @@
 		load_ban_current:function(page){
 			if(!this.ban_alive() || this._active_page !== 'history') return;
 			var _this = this, state = this._ban_views.current, p = page || state.p || 1;
+			var search = String($('#ban-global-search-query').val() || '').trim();
 			var query = {p:p,limit:20,ip:String($('#ban-current-ip').val() || '').trim(),state:$('#ban-current-state').val() || 'active'}, site = String($('#ban-current-site').val() || '').trim();
 			if(site) query.site = site;
+			if(search) query.search = search;
 			state.appliedIp = query.ip;
 			$('#ban-current-all-sites').prop('hidden',!site || !query.ip);
-			var scopeKey = JSON.stringify([query.ip,site,query.state]);
+			var scopeKey = JSON.stringify([query.ip,site,query.state,search]);
 			if(state.scopeKey !== scopeKey){
 				state.scopeKey = scopeKey; state.snapshot = false; state.rows = []; state.total = 0;
 				$('#ban-current-rows').html('<tr><td colspan="6">正在读取所选范围。</td></tr>');
@@ -3773,6 +3808,9 @@
 				if(query.state === 'active' && summary.unknown_entries > 0) empty += '另有 '+summary.unknown_entries+' 条状态未核验，请点击上方“状态未核验”查看，不能当作已经解封。';
 				$('#ban-current-rows').html(rows || '<tr><td colspan="6">'+empty+'</td></tr>');
 				$('#ban-current-status').text((unavailable ? '执行端未核验，当前生效数量未知。' : res.coverage.partial ? '部分来源未确认，计数仅为已确认部分。' : '已取得本次状态快照。')+(site ? ' 当前只列归属于本站的条目，不含全局封禁。' : '')+' IP 按规范地址去重，一 IP 可对应多个站点或来源；解除一项不等于解除其他项。'+(typeof res.coverage.notice === 'string' ? res.coverage.notice : ''));
+				if(search && String($('#ban-global-search-query').val() || '').trim() === search){
+					$('#ban-global-search-status').text('全体搜索已更新当前封禁；历史合并记录正在或已分别更新。');
+				}
 				_this.ban_page_controls('current',state);
 			},failed);
 		},
@@ -3829,8 +3867,10 @@
 			if(!this.ban_alive() || this._active_page !== 'history') return;
 			var _this = this, state = this._ban_views.history, p = page || 1;
 			state.loading = true; state.ready = false;
+			var search = String($('#ban-global-search-query').val() || '').trim();
 			var query = {p:p,limit:20,view:'grouped',days:$('#ban-history-days').val() || '7',ip:String($('#ban-history-ip').val() || '').trim(),site:String($('#ban-history-site').val() || '').trim()};
 			if(!query.site) delete query.site;
+			if(search) query.search = search;
 			$('#ban-history-status').text('正在合并历史记录，原日志不变。');
 			function failed(){state.loading = false;$('#ban-history-status').text('读取失败；'+(state.snapshot ? '保留旧快照，仅供参考。' : '记录状态未知。'));$('#ban-history-prev,#ban-history-next').prop('disabled',true);}
 			this.ban_read('history','get_ban_history',query,function(res){
@@ -3839,6 +3879,9 @@
 				var esc = _this.endpoint_text;
 				$('#ban-history-rows').html(res.rows.map(function(row,index){return '<tr><td><strong>'+esc(row.ip)+'</strong><br>'+esc(row.site)+'</td><td>'+esc(row.reason_text || row.reason)+'</td><td><strong>'+row.count+' 次</strong></td><td>'+esc(_this.risk_advice_time(row.first_time))+'<br>'+esc(_this.risk_advice_time(row.last_time))+'</td><td><button type="button" class="btn btn-default btn-xs ban-history-detail" data-index="'+index+'">查看明细</button> <button type="button" class="btn btn-default btn-xs ban-history-quick" data-index="'+index+'">封禁</button></td></tr>';}).join('') || '<tr><td colspan="5">本次读取范围未找到匹配记录，不代表范围外没有记录。</td></tr>');
 				$('#ban-history-status').text('合并后 '+res.total+' 组；每组保留完整明细入口。日志条数不等于独立攻击次数；历史记录不代表当前封禁。'+_this.report_coverage_notice(res.coverage));
+				if(search && String($('#ban-global-search-query').val() || '').trim() === search){
+					$('#ban-global-search-status').text('全体搜索已分别更新当前封禁和合并历史。');
+				}
 				_this.ban_page_controls('history',state);
 			},failed);
 		},
